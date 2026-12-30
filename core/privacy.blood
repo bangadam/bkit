@@ -1,0 +1,42 @@
+namespace core
+
+/// Return only a numeric decision; environment values never come back from the page.
+pub fn screenshot_guard_expression(values: Vec<str>) -> str {
+    let encoded = std.bytes.Bytes.new()
+    encoded.push_byte('[')
+    for i in 0..values.len() { if i > 0 { encoded.push_byte(',') }; std.json.push_str(mut encoded, values[i].clone()) }
+    encoded.push_byte(']')
+    let code = "(() => { const secrets = "
+    code.push(std.bytes.to_str(encoded.view_of()) ?? "[]")
+    code.push("; const contains = text => secrets.some(s => s.length > 0 && String(text).includes(s)); const seen = new Set(); function inspect(w) { try { if (seen.has(w)) return 0; seen.add(w); const d = w.document; if (!d || !d.documentElement || !d.body) return 2; let unknown = false; const roots = [d.body]; for (let i = 0; i < roots.length; i++) { const root = roots[i]; if (contains(typeof root.innerText === 'string' ? root.innerText : root.textContent)) return 1; for (const el of root.querySelectorAll('input,textarea,select')) { if (String(el.type).toLowerCase() === ('pass'+'word')) continue; const style = w.getComputedStyle(el); if (style.display !== 'none' && style.visibility !== 'hidden' && style.visibility !== 'collapse' && Number(style.opacity) !== 0 && el.getClientRects().length > 0 && contains(el.value)) return 1; } for (const el of root.querySelectorAll('*')) { if (el.shadowRoot) roots.push(el.shadowRoot); } for (const frame of root.querySelectorAll('iframe,frame')) { const result = inspect(frame.contentWindow); if (result === 1) return 1; if (result !== 0) unknown = true; } } return unknown ? 2 : 0; } catch (_) { return 2; } } return {guard: inspect(window)}; })()")
+    code
+}
+
+pub fn screenshot_omission_reason(ok: bool, data: str) -> str {
+    let state: i64 = if ok {
+        try {
+            let c = std.json.Cursor.new(std.bytes.of_str(data).view_of())
+            match c.get_field("value")? { .Some(v) => v.i64_or("guard", 2)?, .None => 2 }
+        } catch { std.json.Bad { .. } => 2 }
+    } else { 2 }
+    if state == 0 { return "" }
+    if state == 1 { return "screenshot omitted: an environment value is visible on the page" }
+    if state == 3 { return "screenshot omitted: an environment value was entered into a non-password field or used in eval on this document" }
+    "screenshot omitted: could not verify that environment values are absent"
+}
+
+test "screenshot guard includes readable frames and ordinary values with a numeric result" {
+    let code = screenshot_guard_expression(["a\"b\nsecret"])
+    assert code.contains("a\\\"b\\nsecret")
+    assert code.contains("input,textarea,select")
+    assert code.contains("iframe,frame")
+    assert code.contains("el.shadowRoot")
+    assert screenshot_omission_reason(true, "{\"value\":{\"guard\":3}}").contains("on this document")
+    assert code.contains("('pass'+'word')")
+    assert code.contains("return 2")
+    assert screenshot_omission_reason(true, "{\"value\":{\"guard\":0}}") == ""
+    assert screenshot_omission_reason(true, "{\"value\":{\"guard\":1}}").contains("is visible")
+    assert screenshot_omission_reason(true, "{\"value\":{\"guard\":2}}").contains("could not verify")
+    assert screenshot_omission_reason(true, "{\"value\":true}").contains("could not verify")
+    assert screenshot_omission_reason(false, "{}").contains("could not verify")
+}

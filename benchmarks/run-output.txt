@@ -1,0 +1,723 @@
+bkit CLI benchmark
+tools: bkit, playwright-cli, agent-browser, chrome-devtools-axi
+bkit: bkit
+engine: dormer
+fixture: http://127.0.0.1:50038
+settings: cold_n=5 warm_n=15 warmups=2 large_n=8 workflow_n=5 loop_n=150
+cold open...
+warm commands...
+large page...
+workflow...
+loop evals...
+semantics...
+
+== COLD OPEN (fresh session) ==
+bkit                   open : med 664.3 p95 699.5 mean 667.6 min 639.0 max 699.5 (n=5)
+                       close: med 79.2 p95 97.5 mean 82.4 min 73.3 max 97.5 (n=5)
+playwright-cli         open : med 1319.6 p95 1555.6 mean 1344.2 min 1151.4 max 1555.6 (n=5)
+                       close: med 468.7 p95 511.3 mean 471.4 min 451.2 max 511.3 (n=5)
+agent-browser          open : med 1327.0 p95 1594.8 mean 1366.9 min 1064.0 max 1594.8 (n=5)
+                       close: med 347.1 p95 427.2 mean 363.6 min 341.0 max 427.2 (n=5)
+chrome-devtools-axi    open : med 4097.8 p95 4505.3 mean 4126.9 min 3935.1 max 4505.3 (n=5)
+                       close: med 290.2 p95 345.4 mean 294.6 min 233.7 max 345.4 (n=5)
+
+== WARM COMMANDS ==
+command    tool                   label                      median     p95        mean       min        max
+snapshot   bkit                   snapshot                       11.8     13.3     12.1      9.8     20.6
+snapshot   playwright-cli         snapshot                      262.1    323.6    272.3    244.8    325.6
+snapshot   agent-browser          snapshot                      167.2    168.6    166.6    162.1    169.4
+snapshot   chrome-devtools-axi    snapshot                      305.1    341.4    313.9    299.2    354.6
+eval       bkit                   eval                           10.4     13.7     10.9      9.0     15.7
+eval       playwright-cli         eval                          765.3    799.1    772.2    743.9    809.4
+eval       agent-browser          eval                          165.1    166.8    164.8    159.4    171.2
+eval       chrome-devtools-axi    eval                          293.9    296.6    293.2    287.3    300.1
+click      bkit                   click                         213.9    228.5    215.4    192.9    234.2
+click      playwright-cli         click                         825.8    882.6    830.9    783.5    902.9
+click      agent-browser          click                         169.1    176.1    172.2    166.7    210.4
+click      chrome-devtools-axi    click (snapshot+click)       1077.2   1109.7   1089.7   1058.0   1176.6
+fill       bkit                   fill                          562.3    648.1    581.9    539.4    667.0
+fill       playwright-cli         fill                          314.2    366.5    318.3    276.4    395.6
+fill       agent-browser          fill                          167.3    174.8    168.6    164.0    182.0
+fill       chrome-devtools-axi    fill (snapshot+fill)         1057.1   1112.6   1068.9   1044.4   1117.3
+check      bkit                   check                         564.2    659.5    578.0    521.8    675.0
+check      playwright-cli         check                         274.5    325.6    279.6    237.3    401.3
+check      agent-browser          check                         168.3    172.5    168.6    160.5    176.4
+check      chrome-devtools-axi    —                          —
+select     bkit                   select                        571.6    593.3    572.7    549.9    594.4
+select     playwright-cli         select                        272.2    314.6    284.0    247.2    417.1
+select     agent-browser          select                        168.9    175.4    169.0    161.3    182.5
+select     chrome-devtools-axi    —                          —
+press      bkit                   press                         546.5    561.7    548.5    516.0    667.9
+press      playwright-cli         press                         801.6   1512.3   1021.8    759.6   2995.6
+press      agent-browser          press                         175.4    184.4    174.9    163.1    186.1
+press      chrome-devtools-axi    press                         540.9    616.0    559.0    515.9    623.9
+requests   bkit                   requests                       13.2     17.7     13.2      9.3     18.3
+requests   playwright-cli         requests                      365.0    512.2    415.1    295.4   1117.5
+requests   agent-browser          requests                      166.6    177.1    168.1    162.3    186.2
+requests   chrome-devtools-axi    requests                      114.0    256.8    158.1     90.9    670.1
+console    bkit                   console                        11.3     67.5     20.4      9.5     97.0
+console    playwright-cli         console                       300.0    332.5    302.3    267.2    376.2
+console    agent-browser          console                       164.7    167.1    164.8    159.8    168.1
+console    chrome-devtools-axi    console                       101.2    121.0    106.8     89.0    155.7
+screenshot bkit                   screenshot                     12.5     14.4     13.8     11.3     28.9
+screenshot playwright-cli         screenshot                    320.1    348.6    324.9    292.1    379.5
+screenshot agent-browser          screenshot                    187.7    197.4    188.9    178.5    202.1
+screenshot chrome-devtools-axi    screenshot                    131.2    151.7    135.1    118.2    158.0
+goto       bkit                   goto                          213.1    221.2    214.7    209.5    223.8
+goto       playwright-cli         goto                          334.0    381.2    349.0    306.7    522.1
+goto       agent-browser          goto                          190.9    212.7    196.7    182.3    270.7
+goto       chrome-devtools-axi    —                          —
+reload     bkit                   reload                        212.0    225.2    213.6    205.6    229.8
+reload     playwright-cli         reload                        341.8    575.4    384.0    313.7    693.5
+reload     agent-browser          reload                        194.8    206.5    196.5    185.0    212.4
+reload     chrome-devtools-axi    —                          —
+resize     bkit                   resize                        545.6    557.6    548.5    532.0    595.9
+resize     playwright-cli         resize                        310.6    471.7    334.2    284.9    512.2
+resize     agent-browser          resize                        166.8    172.9    172.3    162.4    252.0
+resize     chrome-devtools-axi    resize                         99.7    107.2     99.6     90.4    119.6
+status     bkit                   status                         10.6     11.4     10.4      8.8     11.6
+status     playwright-cli         —                          —
+status     agent-browser          —                          —
+status     chrome-devtools-axi    —                          —
+
+== LARGE PAGE (300 rows, 300 buttons) ==
+snapshot   bkit                   med 277.0 p95 353.8 mean 290.8 min 268.7 max 353.8 (n=8)
+snapshot   playwright-cli         med 395.8 p95 517.0 mean 401.4 min 303.9 max 517.0 (n=8)
+snapshot   agent-browser          med 233.5 p95 992.6 mean 329.8 min 227.2 max 992.6 (n=8)
+snapshot   chrome-devtools-axi    med 399.5 p95 585.5 mean 428.9 min 363.1 max 585.5 (n=8)
+eval       bkit                   med 10.3 p95 16.6 mean 12.0 min 9.1 max 16.6 (n=8)
+eval       playwright-cli         med 771.1 p95 850.0 mean 778.7 min 757.5 max 850.0 (n=8)
+eval       agent-browser          med 165.7 p95 178.5 mean 167.0 min 160.8 max 178.5 (n=8)
+eval       chrome-devtools-axi    med 302.7 p95 318.8 mean 304.0 min 289.6 max 318.8 (n=8)
+
+== WORKFLOW (fresh session) ==
+bkit                   med 2344.1 p95 2657.1 mean 2403.2 min 2280.8 max 2657.1 (n=5)
+playwright-cli         med 5486.3 p95 5964.5 mean 5596.0 min 5385.1 max 5964.5 (n=5)
+agent-browser          med 3163.7 p95 11181.1 mean 4805.9 min 2898.5 max 11181.1 (n=5)
+chrome-devtools-axi    med 8688.7 p95 10210.1 mean 8837.7 min 7825.4 max 10210.1 (n=5)
+
+== LOOP (sequential evals) ==
+bkit                   total 1553.0 ms | per-call med 10.0 p95 13.4 mean 10.3 min 8.3 max 20.8 (n=150)
+playwright-cli         total 124468.1 ms | per-call med 754.3 p95 1113.4 mean 829.5 min 726.8 max 2211.0 (n=150)
+agent-browser          total 25560.8 ms | per-call med 166.3 p95 191.6 mean 170.3 min 159.9 max 267.6 (n=150)
+chrome-devtools-axi    total 47441.4 ms | per-call med 295.5 p95 432.1 mean 316.2 min 280.4 max 921.2 (n=150)
+
+== SEMANTICS ==
+{
+ "bkit": {
+  "all_rc_zero": true,
+  "effects_ok": true,
+  "effects": {
+   "i": {
+    "expected": "hello",
+    "actual": "hello",
+    "ok": true
+   },
+   "n": {
+    "expected": "1",
+    "actual": "1",
+    "ok": true
+   },
+   "c": {
+    "expected": true,
+    "actual": true,
+    "ok": true
+   },
+   "s": {
+    "expected": "b",
+    "actual": "b",
+    "ok": true
+   }
+  },
+  "parsed": {
+   "i": "hello",
+   "n": "1",
+   "c": true,
+   "s": "b"
+  },
+  "screenshot_png": true,
+  "screenshot": {
+   "bytes": 16292,
+   "width": 1024,
+   "height": 768
+  },
+  "steps": [
+   {
+    "step": "open",
+    "ok": true
+   },
+   {
+    "step": "fill",
+    "ok": true
+   },
+   {
+    "step": "click",
+    "ok": true
+   },
+   {
+    "step": "check",
+    "ok": true
+   },
+   {
+    "step": "select",
+    "ok": true
+   },
+   {
+    "step": "eval",
+    "ok": true
+   },
+   {
+    "step": "screenshot",
+    "ok": true
+   }
+  ],
+  "supported_checks": [
+   "i",
+   "n",
+   "c",
+   "s"
+  ]
+ },
+ "playwright-cli": {
+  "all_rc_zero": true,
+  "effects_ok": true,
+  "effects": {
+   "i": {
+    "expected": "hello",
+    "actual": "hello",
+    "ok": true
+   },
+   "n": {
+    "expected": "1",
+    "actual": "1",
+    "ok": true
+   },
+   "c": {
+    "expected": true,
+    "actual": true,
+    "ok": true
+   },
+   "s": {
+    "expected": "b",
+    "actual": "b",
+    "ok": true
+   }
+  },
+  "parsed": {
+   "i": "hello",
+   "n": "1",
+   "c": true,
+   "s": "b"
+  },
+  "screenshot_png": true,
+  "screenshot": {
+   "bytes": 8647,
+   "width": 1280,
+   "height": 720
+  },
+  "steps": [
+   {
+    "step": "open",
+    "ok": true
+   },
+   {
+    "step": "fill",
+    "ok": true
+   },
+   {
+    "step": "click",
+    "ok": true
+   },
+   {
+    "step": "check",
+    "ok": true
+   },
+   {
+    "step": "select",
+    "ok": true
+   },
+   {
+    "step": "eval",
+    "ok": true
+   },
+   {
+    "step": "screenshot",
+    "ok": true
+   }
+  ],
+  "supported_checks": [
+   "i",
+   "n",
+   "c",
+   "s"
+  ]
+ },
+ "agent-browser": {
+  "all_rc_zero": true,
+  "effects_ok": true,
+  "effects": {
+   "i": {
+    "expected": "hello",
+    "actual": "hello",
+    "ok": true
+   },
+   "n": {
+    "expected": "1",
+    "actual": "1",
+    "ok": true
+   },
+   "c": {
+    "expected": true,
+    "actual": true,
+    "ok": true
+   },
+   "s": {
+    "expected": "b",
+    "actual": "b",
+    "ok": true
+   }
+  },
+  "parsed": {
+   "i": "hello",
+   "n": "1",
+   "c": true,
+   "s": "b"
+  },
+  "screenshot_png": true,
+  "screenshot": {
+   "bytes": 8146,
+   "width": 1280,
+   "height": 577
+  },
+  "steps": [
+   {
+    "step": "open",
+    "ok": true
+   },
+   {
+    "step": "fill",
+    "ok": true
+   },
+   {
+    "step": "click",
+    "ok": true
+   },
+   {
+    "step": "check",
+    "ok": true
+   },
+   {
+    "step": "select",
+    "ok": true
+   },
+   {
+    "step": "eval",
+    "ok": true
+   },
+   {
+    "step": "screenshot",
+    "ok": true
+   }
+  ],
+  "supported_checks": [
+   "i",
+   "n",
+   "c",
+   "s"
+  ]
+ },
+ "chrome-devtools-axi": {
+  "all_rc_zero": true,
+  "effects_ok": true,
+  "effects": {
+   "i": {
+    "expected": "hello",
+    "actual": "hello",
+    "ok": true
+   },
+   "n": {
+    "expected": "1",
+    "actual": "1",
+    "ok": true
+   }
+  },
+  "parsed": {
+   "i": "hello",
+   "n": "1",
+   "c": false,
+   "s": "a"
+  },
+  "screenshot_png": true,
+  "screenshot": {
+   "bytes": 48555,
+   "width": 1200,
+   "height": 2029
+  },
+  "steps": [
+   {
+    "step": "open",
+    "ok": true
+   },
+   {
+    "step": "fill",
+    "ok": true
+   },
+   {
+    "step": "click",
+    "ok": true
+   },
+   {
+    "step": "check",
+    "ok": true,
+    "skipped": true
+   },
+   {
+    "step": "select",
+    "ok": true,
+    "skipped": true
+   },
+   {
+    "step": "eval",
+    "ok": true
+   },
+   {
+    "step": "screenshot",
+    "ok": true
+   }
+  ],
+  "supported_checks": [
+   "i",
+   "n"
+  ]
+ }
+}
+
+== META ==
+{
+ "generated_at": "2026-12-30T11:16:20Z",
+ "platform": "macOS-26.6.2-arm64-arm-64bit",
+ "machine": "arm64",
+ "python": "3.12.0",
+ "node": "v22.24.0",
+ "load_avg_start": [
+  22.14,
+  39.55,
+  28.12
+ ],
+ "load_avg_end": [
+  19.59,
+  20.92,
+  22.7
+ ],
+ "fixture": {
+  "simple": "http://127.0.0.1:50038/simple",
+  "large": "http://127.0.0.1:50038/large"
+ },
+ "bkit_binary": {
+  "name": "bkit",
+  "bytes": 2308977,
+  "sha256": "545cd5040ee9059da7de0e91a58fb483de5df90b19e176e964103e778a977df0"
+ },
+ "engine_binary": {
+  "name": "dormer",
+  "bytes": 6586563,
+  "sha256": "e7e21faf7f72c59a740dac2e9e49a6768954e69b348400043b6b59eda80e384d"
+ },
+ "tools": {
+  "bkit": {
+   "name": "bkit",
+   "binary": "bkit",
+   "resolved_binary": "bkit",
+   "version": "bkit 0.1.0",
+   "bytes": 2308977,
+   "sha256": "545cd5040ee9059da7de0e91a58fb483de5df90b19e176e964103e778a977df0"
+  },
+  "playwright-cli": {
+   "name": "playwright-cli",
+   "binary": "playwright-cli",
+   "resolved_binary": "playwright-cli.js",
+   "version": "0.1.25",
+   "bytes": 4781,
+   "sha256": "a174d071b97fd0480e9ff25625d7bc2880f8a795152236360a6808e74ccaf614"
+  },
+  "agent-browser": {
+   "name": "agent-browser",
+   "binary": "agent-browser",
+   "resolved_binary": "agent-browser-darwin-arm64",
+   "version": "agent-browser 0.27.0",
+   "bytes": 10081664,
+   "sha256": "a703fd9b74836d2849cfd6deb279e5d8ddcb768aa7b3d9c00352166cb930757a"
+  },
+  "chrome-devtools-axi": {
+   "name": "chrome-devtools-axi",
+   "binary": "chrome-devtools-axi",
+   "resolved_binary": "chrome-devtools-axi.js",
+   "version": "0.1.34",
+   "bytes": 322,
+   "sha256": "3d1b08e684680f036da84c9e790e176eb638653fb566619459e0456d93428e7a"
+  }
+ },
+ "settings": {
+  "cold_n": 5,
+  "warm_n": 15,
+  "warmups": 2,
+  "large_n": 8,
+  "workflow_n": 5,
+  "loop_n": 150,
+  "warm_commands": [
+   "snapshot",
+   "eval",
+   "click",
+   "fill",
+   "check",
+   "select",
+   "press",
+   "requests",
+   "console",
+   "screenshot",
+   "goto",
+   "reload",
+   "resize",
+   "status"
+  ],
+  "eval_expr": "document.querySelector(\"#i\").value + \"|\" + document.querySelector(\"#n\").textContent",
+  "large_eval_expr": "document.querySelectorAll(\"table tr\").length",
+  "loop_eval_expr": "1+1",
+  "semantics_expr": "JSON.stringify({i:document.querySelector(\"#i\").value,n:document.querySelector(\"#n\").textContent,c:document.querySelector(\"#c\").checked,s:document.querySelector(\"#s\").value})",
+  "workflow_steps": [
+   "open",
+   "snapshot",
+   "fill #i hello",
+   "click #btn",
+   "press Enter",
+   "eval document.querySelector(\"#i\").value + \"|\" + document.querySelector(\"#n\").textContent",
+   "console",
+   "requests/network",
+   "screenshot",
+   "resize 800 600",
+   "close"
+  ]
+ },
+ "command_mapping": {
+  "bkit": {
+   "snapshot": [
+    "snapshot"
+   ],
+   "eval": [
+    "eval",
+    "$EXPR"
+   ],
+   "click": [
+    "click",
+    "#btn"
+   ],
+   "fill": [
+    "fill",
+    "#i",
+    "$TEXT"
+   ],
+   "check": [
+    "check",
+    "#c"
+   ],
+   "select": [
+    "select",
+    "#s",
+    "b"
+   ],
+   "press": [
+    "press",
+    "Enter"
+   ],
+   "requests": [
+    "requests"
+   ],
+   "console": [
+    "console"
+   ],
+   "screenshot": [
+    "screenshot",
+    "--filename",
+    "$PNG"
+   ],
+   "goto": [
+    "goto",
+    "$URL"
+   ],
+   "reload": [
+    "reload"
+   ],
+   "resize": [
+    "resize",
+    "800",
+    "600"
+   ],
+   "status": [
+    "status"
+   ]
+  },
+  "playwright-cli": {
+   "snapshot": [
+    "snapshot"
+   ],
+   "eval": [
+    "eval",
+    "$EXPR"
+   ],
+   "click": [
+    "click",
+    "#btn"
+   ],
+   "fill": [
+    "fill",
+    "#i",
+    "$TEXT"
+   ],
+   "check": [
+    "check",
+    "#c"
+   ],
+   "select": [
+    "select",
+    "#s",
+    "b"
+   ],
+   "press": [
+    "press",
+    "Enter"
+   ],
+   "requests": [
+    "requests"
+   ],
+   "console": [
+    "console"
+   ],
+   "screenshot": [
+    "screenshot",
+    "--filename=$PNG"
+   ],
+   "goto": [
+    "goto",
+    "$URL"
+   ],
+   "reload": [
+    "reload"
+   ],
+   "resize": [
+    "resize",
+    "800",
+    "600"
+   ],
+   "status": null
+  },
+  "agent-browser": {
+   "snapshot": [
+    "snapshot"
+   ],
+   "eval": [
+    "eval",
+    "$EXPR"
+   ],
+   "click": [
+    "click",
+    "#btn"
+   ],
+   "fill": [
+    "fill",
+    "#i",
+    "$TEXT"
+   ],
+   "check": [
+    "check",
+    "#c"
+   ],
+   "select": [
+    "select",
+    "#s",
+    "b"
+   ],
+   "press": [
+    "press",
+    "Enter"
+   ],
+   "requests": [
+    "network",
+    "requests"
+   ],
+   "console": [
+    "console"
+   ],
+   "screenshot": [
+    "screenshot",
+    "$PNG"
+   ],
+   "goto": [
+    "open",
+    "$URL"
+   ],
+   "reload": [
+    "reload"
+   ],
+   "resize": [
+    "set",
+    "viewport",
+    "800",
+    "600"
+   ],
+   "status": null
+  },
+  "chrome-devtools-axi": {
+   "snapshot": [
+    "snapshot"
+   ],
+   "eval": [
+    "eval",
+    "$EXPR"
+   ],
+   "click": [
+    "click",
+    "#btn"
+   ],
+   "fill": [
+    "fill",
+    "#i",
+    "$TEXT"
+   ],
+   "check": null,
+   "select": null,
+   "press": [
+    "press",
+    "Enter"
+   ],
+   "requests": [
+    "network"
+   ],
+   "console": [
+    "console"
+   ],
+   "screenshot": [
+    "screenshot",
+    "$PNG"
+   ],
+   "goto": null,
+   "reload": null,
+   "resize": [
+    "resize",
+    "800",
+    "600"
+   ],
+   "status": null
+  }
+ },
+ "notes": {
+  "chrome-devtools-axi": "click and fill are measured as a fresh snapshot plus the action, because chrome-devtools-axi requires @uid refs from the latest snapshot. It has no check, select, goto, reload or status command. requests maps to `network`.",
+  "agent-browser": "goto maps to `open <url>`, requests maps to `network requests`, resize maps to `set viewport 800 600`.",
+  "playwright-cli": "screenshot uses `--filename=PATH`; goto/reload/resize are native commands.",
+  "bkit": "screenshot uses `--filename PATH`; close maps to `kill`; status exists only in bkit."
+ }
+}
+
+ERRORS: 0
+
+results: benchmarks/results.json
+RESULT: PASS

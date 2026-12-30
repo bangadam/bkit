@@ -1,0 +1,149 @@
+namespace core
+
+pub fn login_capabilities(schema: str) -> bool {
+    engine_property(schema, "preview_cookies", "allowAny") && engine_property(schema, "preview_set_cookies", "allowAny") && engine_property(schema, "preview_storage", "entries")
+}
+
+pub fn login_quote(value: str) -> str {
+    let out = std.bytes.Bytes.new()
+    std.json.push_str(mut out, value)
+    std.bytes.to_str(out.view_of()) ?? "\"\""
+}
+
+pub fn login_raw(c: std.json.Cursor) -> str {
+    (std.bytes.to_str(c.raw() ?? std.bytes.of_str("null").view_of()) ?? "null").clone()
+}
+
+pub fn login_origins_json(origins: Vec<str>) -> str {
+    let out = "["
+    for i in 0..origins.len() {
+        if i > 0 { out.push(",") }
+        out.push(login_quote(origins[i].clone()))
+    }
+    out.push("]")
+    out
+}
+
+pub fn login_origin(url: str) -> str {
+    let origin = url_origin(url)
+    if !origin.starts_with("http://") && !origin.starts_with("https://") { return "" }
+    for i in 0..origin.len() {
+        let b = origin.byte(i)
+        if b <= 32 || b == 127 || b == '\\' || b == '"' || b == '{' || b == '}' { return "" }
+    }
+    origin
+}
+
+fn login_fields(c: std.json.Cursor, allowed: Vec<str>) -> bool fails { std.json.Bad } {
+    if !(c.kind()? is .Object) { return false }
+    let fields = c
+    let seen: Vec<str> = []
+    while fields.next_field()? is .Some(f) {
+        let key = f.key_str()?
+        if !allowed.contains(key) || seen.contains(key) { return false }
+        seen.push(key)
+    }
+    true
+}
+
+/// Validate the entire envelope before a caller changes any browser storage.
+pub fn login_valid_state(text: str) -> bool {
+    try {
+        let c = std.json.Cursor.new(std.bytes.of_str(text).view_of())
+        if login_raw(c).trim() != text.trim() { return false }
+        if !login_fields(c, ["format", "cookies", "origins"])?  { return false }
+        if c.str_or("format", "")? != "bkit-state-1" { return false }
+        let cookies = c.get_field("cookies")? ?? { return false }
+        if !(cookies.kind()? is .Array) { return false }
+        let cookie_count: u64 = 0
+        while cookies.next_elem()? is .Some(cookie) {
+            cookie_count += 1
+            if cookie_count > 256 { return false }
+            if !login_fields(cookie, ["name", "value", "domain", "path", "secure", "httpOnly", "sameSite", "expires"])?  { return false }
+            if cookie.str_or("name", "")?.len() == 0 || cookie.str_or("domain", "")?.len() == 0 || !cookie.str_or("path", "")?.starts_with("/") { return false }
+            let value = cookie.get_field("value")? ?? { return false }
+            let _ = value.as_str()?
+            let _ = cookie.bool_or("secure", false)?
+            let _ = cookie.bool_or("httpOnly", false)?
+            if cookie.get_field("sameSite")? is .Some(same) {
+                let value = same.as_str()?
+                if value != "None" && value != "Lax" && value != "Strict" { return false }
+            }
+            if cookie.get_field("expires")? is .Some(expiry) {
+                if !(expiry.kind()? is .Number) { return false }
+            }
+        }
+        let origins = c.get_field("origins")? ?? { return false }
+        if !(origins.kind()? is .Array) { return false }
+        let seen: Vec<str> = []
+        while origins.next_elem()? is .Some(item) {
+            if !login_fields(item, ["origin", "localStorage"])?  { return false }
+            let origin = item.str_or("origin", "")?
+            if origin.len() == 0 || login_origin(origin) != origin || seen.contains(origin) { return false }
+            seen.push(origin)
+            let entries = item.get_field("localStorage")? ?? { return false }
+            if !(entries.kind()? is .Object) { return false }
+            let keys: Vec<str> = []
+            while entries.next_field()? is .Some(f) {
+                let key = f.key_str()?
+                if keys.contains(key) { return false }
+                keys.push(key)
+                let _ = f.value.as_str()?
+            }
+        }
+        true
+    } catch { std.json.Bad { .. } => false }
+}
+
+/// Explicit file arguments are permission; optional uploadRoot remains a realpath boundary.
+pub fn login_upload_paths(paths: Vec<str>, root: str) -> Option<str> needs { std.sys.Fs } {
+    if paths.len() == 0 { return .Some("upload needs REF FILE...") }
+    let boundary: str = if root.len() == 0 { "" } else {
+        try { std.sys.Fs.resolve(root.clone())? } catch { std.sys.IoError { .. } => { return .Some("Cannot resolve --upload-root") } }
+    }
+    for path in paths {
+        let real: str = try { std.sys.Fs.resolve(path.clone())? } catch { std.sys.IoError { .. } => { return .Some("Upload file does not exist or cannot be read") } }
+        if boundary.len() > 0 {
+            let prefix = boundary.clone()
+            if !prefix.ends_with("/") { prefix.push("/") }
+            if !real.starts_with(prefix) { return .Some("Upload file is outside --upload-root") }
+        }
+        let valid: bool = try {
+            let info = std.sys.Fs.stat(real.clone())?
+            if !(info.kind is .File) { return .Some("Upload path must be a regular file") }
+            if info.len > 16777216 { return .Some("Upload exceeds the engine limit of 16 MiB per file") }
+            let fd = std.sys.Fs.open(real, .Read)?
+            std.sys.Fs.close_quiet(move fd)
+            true
+        } catch { std.sys.IoError { .. } => false }
+        if !valid { return .Some("Upload file cannot be read") }
+    }
+    .None
+}
+
+test "upload rejects empty missing and non-file paths before dispatch" {
+    provide { std.sys.Host } {
+        assert login_upload_paths([], "").is_some()
+        assert login_upload_paths(["/tmp"], "").is_some()
+        assert login_upload_paths(["/dev/null"], "").is_some()
+        assert login_upload_paths(["/bkit-state8-missing-file"], "").is_some()
+    }
+}
+
+test "state capabilities require explicit schema support for every operation" {
+    assert !login_capabilities("[]")
+    assert !login_capabilities("[{\"name\":\"preview_storage\",\"inputSchema\":{\"properties\":{\"entries\":{}}}}]")
+    assert login_capabilities("[{\"name\":\"preview_cookies\",\"inputSchema\":{\"properties\":{\"allowAny\":{}}}},{\"name\":\"preview_set_cookies\",\"inputSchema\":{\"properties\":{\"allowAny\":{}}}},{\"name\":\"preview_storage\",\"inputSchema\":{\"properties\":{\"entries\":{}}}}]")
+}
+
+test "state validation rejects unknown damaged and duplicate envelopes" {
+    assert login_valid_state("{\"format\":\"bkit-state-1\",\"cookies\":[],\"origins\":[]}")
+    assert !login_valid_state("{}")
+    assert !login_valid_state("{\"format\":\"bkit-state-1\",\"cookies\":[],\"origins\":[]} trailing")
+    assert !login_valid_state("{\"format\":\"bkit-state-1\",\"cookies\":[],\"origins\":[],\"origins\":[]}")
+    assert !login_valid_state("{\"format\":\"bkit-state-1\",\"cookies\":[{\"name\":\"login\",\"value\":4,\"domain\":\"x.test\",\"path\":\"/\"}],\"origins\":[]}")
+    assert !login_valid_state("{\"format\":\"bkit-state-1\",\"cookies\":[],\"origins\":[],\"extra\":1}")
+    assert !login_valid_state("{\"format\":\"bkit-state-1\",\"cookies\":[],\"origins\":[{\"origin\":\"https://x.test/path\",\"localStorage\":{}}]}")
+    assert !login_valid_state("{\"format\":\"bkit-state-1\",\"cookies\":[],\"origins\":[{\"origin\":\"https://x.test\",\"localStorage\":{\"x\":5}}]}")
+    assert login_valid_state("{\"format\":\"bkit-state-1\",\"cookies\":[],\"origins\":[{\"origin\":\"https://x.test\",\"localStorage\":{\"x\":\"secret\"}}]}")
+}

@@ -1,0 +1,121 @@
+namespace core
+
+/// Trace entry numbers are one-based in the current engine trace buffer.
+pub fn network_entry(data: str, number: u64) -> Option<str> {
+    if number == 0 { return .None }
+    try {
+        let trace = std.json.Cursor.new(std.bytes.of_str(data).view_of())
+        if trace.get_field("networkEntries")? is .Some(entries) {
+            let index: u64 = 0
+            loop {
+                match entries.next_elem()? {
+                    .None => break,
+                    .Some(entry) => {
+                        index += 1
+                        if index == number { return .Some((std.bytes.to_str(entry.raw() ?? std.bytes.of_str("{}").view_of()) ?? "{}").clone()) }
+                    },
+                }
+            }
+        }
+    } catch { std.json.Bad { .. } => () }
+    .None
+}
+
+/// Each field is JSON, so page-controlled newlines cannot forge CLI output lines.
+pub fn network_detail(entry: str) -> str {
+    let text = ""
+    try {
+        let item = std.json.Cursor.new(std.bytes.of_str(entry).view_of())
+        let fields: Vec<str> = ["url", "type", "method", "status", "requestHeaders", "responseHeaders", "requestBody", "body", "requestBodyTruncated", "bodyTruncated", "requestBodyUnavailable", "bodyUnavailable", "requestBodyBinary", "bodyBinary", "aborted", "error"]
+        for field in fields {
+            if item.get_field(field.clone())? is .Some(value) {
+                text.push(field)
+                text.push(": ")
+                text.push(std.bytes.to_str(value.raw() ?? std.bytes.of_str("null").view_of()) ?? "null")
+                text.push("\n")
+            }
+        }
+    } catch { std.json.Bad { .. } => () }
+    text
+}
+
+fn network_kind(kind: str) -> str { if kind == "xmlhttprequest" { "xhr" } else { kind.clone() } }
+
+/// Resource timing and the details hook each report the same fetch/XHR. Match
+/// them one-for-one; a detailed status-zero failure is still a real request.
+pub fn network_without_timing_twins(data: str) -> str {
+    try {
+        let trace = std.json.Cursor.new(std.bytes.of_str(data.clone()).view_of())
+        let entries = trace.get_field("networkEntries")? ?? { return data.clone() }
+        let rows: Vec<str> = []
+        loop {
+            match entries.next_elem()? {
+                .None => break,
+                .Some(entry) => rows.push((std.bytes.to_str(entry.raw() ?? std.bytes.of_str("{}").view_of()) ?? "{}").clone()),
+            }
+        }
+        let used: Vec<bool> = []
+        for row in rows { used.push(false) }
+        let kept: Vec<str> = []
+        for row in rows {
+            let entry = std.json.Cursor.new(std.bytes.of_str(row.clone()).view_of())
+            let kind = network_kind(entry.str_or("type", "")?)
+            let timing = entry.str_or("method", "")?.len() == 0 && entry.get_field("start")?.is_some() && entry.i64_or("status", 0)? == 0 && (kind == "fetch" || kind == "xhr")
+            let twin = false
+            if timing {
+                let url = entry.str_or("url", "")?
+                for i in 0..rows.len() {
+                    if used[i] { continue }
+                    let detail = std.json.Cursor.new(std.bytes.of_str(rows[i].clone()).view_of())
+                    if detail.str_or("method", "")?.len() > 0 && network_kind(detail.str_or("type", "")?) == kind && detail.str_or("url", "")? == url {
+                        used[i] = true
+                        twin = true
+                        break
+                    }
+                }
+            }
+            if !twin { kept.push(row.clone()) }
+        }
+        let out = std.bytes.Bytes.new()
+        out.push_byte('{')
+        let fields = trace
+        let first = true
+        while fields.next_field()? is .Some(field) {
+            if !first { out.push_byte(',') }
+            first = false
+            let key = field.key_str()?
+            std.json.push_str(mut out, key.clone())
+            out.push_byte(':')
+            if key == "networkEntries" {
+                out.push_byte('[')
+                for i in 0..kept.len() { if i > 0 { out.push_byte(',') }; out.push_str(kept[i].clone()) }
+                out.push_byte(']')
+            } else { out.push_str(std.bytes.to_str(field.value.raw() ?? std.bytes.of_str("null").view_of()) ?? "null") }
+        }
+        out.push_byte('}')
+        std.bytes.to_str(out.view_of()) ?? data.clone()
+    } catch { std.json.Bad { .. } => data.clone() }
+}
+
+test "timing twins consume one detail each and never erase real failed requests" {
+    let data = "{\"consoleEntries\":[],\"networkEntries\":[{\"url\":\"/api\",\"type\":\"fetch\",\"method\":\"POST\",\"status\":201},{\"url\":\"/api\",\"type\":\"fetch\",\"status\":0,\"start\":1},{\"url\":\"/api\",\"type\":\"fetch\",\"status\":0,\"start\":2},{\"url\":\"/failed\",\"type\":\"fetch\",\"method\":\"GET\",\"status\":0,\"aborted\":true},{\"url\":\"/failed\",\"type\":\"fetch\",\"status\":0,\"start\":3},{\"url\":\"/xhr\",\"type\":\"xhr\",\"method\":\"GET\",\"status\":200},{\"url\":\"/xhr\",\"type\":\"xmlhttprequest\",\"status\":0,\"start\":4}]}"
+    let clean = network_without_timing_twins(data)
+    assert network_entry(clean, 4).is_some()
+    assert network_entry(clean, 5).is_none()
+    assert (network_entry(clean, 3) ?? "").contains("\"aborted\":true")
+    assert (network_entry(clean, 2) ?? "").contains("\"start\":2")
+    assert clean.contains("\"consoleEntries\":[]")
+    assert network_without_timing_twins("not json") == "not json"
+}
+
+test "request details preserve bounded and aborted metadata" {
+    let trace = "{\"networkEntries\":[{\"method\":\"POST\",\"status\":201,\"requestBody\":\"secret\\nline\",\"bodyTruncated\":true,\"aborted\":false}]}"
+    assert network_entry(trace, 0).is_none()
+    assert network_entry(trace, 2).is_none()
+    let detail = network_detail(network_entry(trace, 1) ?? "{}")
+    assert detail.contains("method: \"POST\"")
+    assert detail.contains("bodyTruncated: true")
+    assert detail.contains("aborted: false")
+    assert detail.contains("secret\\nline")
+    assert !detail.contains("secret\nline")
+}

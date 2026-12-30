@@ -1,0 +1,51 @@
+---
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    name: Check, test and build (macOS 15, Apple Silicon)
+    runs-on: macos-15
+    timeout-minutes: 30
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Install Blood 0.0.19
+        run: |
+          curl -fsSL https://blood-lang.org/install.sh | sh
+          export PATH="$HOME/.blood/bin:$PATH"
+          echo "$HOME/.blood/bin" >> "$GITHUB_PATH"
+          blood --version
+
+      - name: Check
+        run: blood check
+
+      - name: Test
+        run: blood test
+
+      - name: Build release binary
+        run: blood build bkit.main --release -o build/bkit
+
+      - name: Verify binary
+        run: ./build/bkit --version
+
+      - name: Check SKILL.md examples against the CLI parser
+        run: |
+          python3 tests/skill.py \
+            --binary "$GITHUB_WORKSPACE/build/bkit" \
+            --file skills/bkit/SKILL.md \
+            --output /tmp/skill.json
+
+      - name: Upload binary
+        uses: actions/upload-artifact@v4
+        with:
+          name: bkit-macos-arm64
+          path: build/bkit

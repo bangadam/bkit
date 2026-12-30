@@ -1,0 +1,60 @@
+namespace bkit
+
+fn validate_mock(a: Args) -> Option<str> {
+    if a.op != "route" { return .None }
+    let choices: u64 = 0
+    if a.flags.contains("body") { choices += 1 }
+    if a.flags.contains("body-file") { choices += 1 }
+    if a.abort_route { choices += 1 }
+    if choices != 1 { return .Some("route needs exactly one of --body TEXT, --body-file FILE, or --abort") }
+    if a.status_code < 200 || a.status_code > 599 { return .Some("route --status must be 200-599") }
+    if a.abort_route && a.flags.contains("status") { return .Some("route --abort does not take --status") }
+    if a.flags.contains("body-file") && a.body_file.len() == 0 { return .Some("route --body-file needs a non-empty path") }
+    if a.body.len() > 65536 { return .Some("route body exceeds 64 KiB") }
+    .None
+}
+
+fn load_route_body(a: Args) -> Result<Args, str> needs { std.sys.Fs } {
+    let result = a.clone()
+    if a.op == "route" && a.flags.contains("body-file") {
+        let body: Option<str> = try { .Some(std.sys.Fs.read_text(a.body_file.clone())?) } catch { std.sys.IoError { .. } => .None, std.Malformed { .. } => .None }
+        result.body = body ?? { return .Err("cannot read UTF-8 route body file") }
+        if result.body.len() > 65536 { return .Err("route body file exceeds 64 KiB") }
+    }
+    .Ok(result)
+}
+
+fn handle_mock(mut s: Session, req: core.Request) -> Handled needs { std.sys.Poll, std.sys.Fs, std.sys.Process, std.sys.Clock } {
+    let tab = if req.tab.len() > 0 { req.tab.clone() } else { s.tab.clone() }
+    let tool = if req.op == "route" { "preview_route" } else if req.op == "unroute" { "preview_unroute" } else { "preview_route_list" }
+    let property = if req.op == "route" { "pattern" } else { "tabId" }
+    if !core.engine_property(s.schema.clone(), tool, property) { let msg = "This engine needs "; msg.push(tool); msg.push(" for fetch/XHR mocking"); return handled_err("unsupported_backend", msg) }
+    if tab.len() == 0 { return handled_err("no_tab", "no active tab; run bkit open first") }
+    let state = evidence_track(s, tab)
+    if req.op == "route" && state.video.len() > 0 { return handled_err("recording_active", "Cannot change routes while recording; stop recording first") }
+    let pairs: Vec<(str, str)> = []; put_str(mut pairs, "tabId", tab.clone())
+    if req.op == "route" {
+        put_str(mut pairs, "pattern", req.arg.clone())
+        if req.clear { pairs.push(("abort".clone(), "true".clone())) }
+        else { put_str(mut pairs, "body", req.value.clone()); let status = ""; status.push_i64(req.width); pairs.push(("status".clone(), status)) }
+    } else if req.op == "unroute" && req.arg.len() > 0 { put_str(mut pairs, "pattern", req.arg.clone()) }
+    let reply = call_tool(mut s, req.op.clone(), tool, pairs, false, req.timeout_ms)
+    if reply.ok && req.op != "route-list" {
+        let list = call_tool(mut s, "route-list", "preview_route_list", [("tabId".clone(), q(tab.clone()))], false, req.timeout_ms)
+        if !list.ok { return handled_reply(list) }
+        let updated = evidence_track(s, tab); updated.mocked = array_items(list.data, "routes").len() > 0
+        evidence_store(mut s, updated)
+    }
+    handled_reply(reply)
+}
+
+test "route requires explicit body or abort and rejects unsupported combinations" {
+    let a = Args.new(); a.op = "route"; a.positionals = ["http://example.test/api*"]; a.status_code = 200; a.flags = ["body"]; a.body = ""
+    assert validate_mock(a).is_none()
+    a.positionals = ["**/api"]
+    assert validate_mock(a).is_none()
+    a.abort_route = true
+    assert validate_mock(a).is_some()
+    a.flags = []; assert validate_mock(a).is_none()
+    a.flags = ["status"]; assert validate_mock(a).is_some()
+}

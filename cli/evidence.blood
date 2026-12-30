@@ -1,0 +1,251 @@
+namespace bkit
+
+struct EvidenceTrack {
+    tab: str, video: str, timeline: str, video_start: u64,
+    trace: str, trace_start: u64, step: u64, actions: u64, mocked: bool,
+    mock_documents: Vec<str>, video_mocked: bool,
+}
+fn evidence_empty(tab: str) -> EvidenceTrack { EvidenceTrack { tab: tab.clone(), video: "", timeline: "", video_start: 0, trace: "", trace_start: 0, step: 0, actions: 0, mocked: false, mock_documents: [], video_mocked: false } }
+fn evidence_track(s: Session, tab: str) -> EvidenceTrack {
+    std.sync.Shared.with_mutex(s.evidence) { mut tracks =>
+        let out = evidence_empty(tab)
+        for track in tracks { if track.tab == tab { out = track.clone() } }
+        out
+    }
+}
+fn evidence_store(mut s: Session, track: EvidenceTrack) {
+    std.sync.Shared.with_mutex(s.evidence) { mut tracks =>
+        let found = false
+        for i in 0..tracks.len() { if tracks[i].tab == track.tab { tracks[i] = track.clone(); found = true; break } }
+        if !found { tracks.push(track.clone()) }
+    }
+}
+fn evidence_remember_mock(mut s: Session, tab: str) needs { std.sys.Poll, std.sys.Process, std.sys.Clock } {
+    let document = privacy_document(mut s, tab.clone())
+    let state = evidence_track(s, tab)
+    if !state.mock_documents.contains(document) { state.mock_documents.push(document) }
+    evidence_store(mut s, state)
+}
+
+fn evidence_page_mocked(mut s: Session, tab: str) -> bool needs { std.sys.Poll, std.sys.Process, std.sys.Clock } {
+    let state = evidence_track(s, tab.clone())
+    if state.mocked { return true }
+    if state.mock_documents.len() == 0 { return false }
+    core.mock_page_seen(state.mock_documents.clone(), privacy_document(mut s, tab))
+}
+
+fn evidence_new_file(path: str) -> bool needs { std.sys.Fs } {
+    try { let fd = std.sys.Fs.open_mode_os(std.path.OsPath.from_str(path), .CreateNew, 384)?; std.sys.Fs.close_quiet(move fd); true } catch { std.sys.IoError { .. } => false }
+}
+fn evidence_append(path: str, line: str) -> bool needs { std.sys.Fs } {
+    try { let old = std.sys.Fs.read_text(path.clone())?; old.push(line); std.sys.write_text(path, old)?; true }
+    catch { std.sys.IoError { .. } => false, std.Malformed { .. } => false }
+}
+fn evidence_command(op: str) -> bool {
+    op == "video-start" || op == "video-stop" || op == "mark" || op == "pointer" || op == "trace-start" || op == "trace-stop"
+}
+fn evidence_action(op: str) -> bool { op == "click" || op == "dblclick" || op == "right-click" || op == "hover" || op == "fill" || op == "type" || op == "select" || op == "check" || op == "uncheck" || op == "upload" || op == "drag" }
+fn mock_command(op: str) -> bool { op == "route" || op == "route-list" || op == "unroute" }
+
+fn handle_evidence(mut s: Session, req: core.Request) -> Handled needs { std.sys.Poll, std.sys.Fs, std.sys.Process, std.sys.Clock } {
+    if !core.engine_property(s.schema.clone(), "preview_video_start", "output") { return handled_err("unsupported_backend", "This engine needs preview_video_start and the video overlay tools for evidence capture") }
+    let tab = if req.tab.len() > 0 { req.tab.clone() } else { s.tab.clone() }
+    if tab.len() == 0 { return handled_err("no_tab", "no active tab; run bkit open first") }
+    let state = evidence_track(s, tab)
+    if req.op == "trace-start" {
+        if state.trace.len() > 0 { return handled_err("operation_failed", "A trace is already active on this tab") }
+        let made: bool = try { if std.sys.Fs.exists(req.path.clone())? { false } else { std.sys.Fs.create_dir_mode(req.path.clone(), 448)?; true } } catch { std.sys.IoError { .. } => false }
+        if !made { return handled_err("usage", "Trace directory exists or cannot be created; refusing to overwrite") }
+        let path = req.path.clone(); path.push("/timeline.jsonl")
+        if !evidence_new_file(path) { return handled_err("operation_failed", "Cannot create the private trace timeline") }
+        state.trace = req.path.clone(); state.trace_start = std.sys.Clock.now(); state.step = 0
+        evidence_store(mut s, state)
+        return Handled { line: ok_data_line(obj([("trace".clone(), q(req.path.clone()))])), stop: false }
+    }
+    if req.op == "trace-stop" {
+        if state.trace.len() == 0 { return handled_err("operation_failed", "No trace is active on this tab") }
+        let path = state.trace.clone(); state.trace = ""; evidence_store(mut s, state)
+        return Handled { line: ok_data_line(obj([("trace".clone(), q(path))])), stop: false }
+    }
+    let pairs: Vec<(str, str)> = []; put_str(mut pairs, "tabId", tab.clone())
+    let tool = ""
+    if req.op == "video-start" {
+        if state.video.len() > 0 { return handled_err("already_recording", "This tab is already recording") }
+        if state.mocked { return handled_err("mock_active", "Cannot record while a route is active; unroute first") }
+        state.video_mocked = evidence_page_mocked(mut s, tab.clone())
+        let file_exists: bool = try { std.sys.Fs.exists(req.path.clone())? } catch { std.sys.IoError { .. } => false }
+        if file_exists { return handled_err("usage", "Video output exists; refusing to overwrite") }
+        state.timeline = req.path.clone(); state.timeline.push(".timeline.jsonl")
+        if !evidence_new_file(state.timeline.clone()) { return handled_err("usage", "Video timeline exists or cannot be created; refusing to overwrite") }
+        put_str(mut pairs, "output", req.path.clone()); tool = "preview_video_start"
+    } else if req.op == "video-stop" { tool = "preview_video_stop" }
+    else if req.op == "mark" {
+        let locator = match s.refs.locator(tab, req.arg.clone()) { .Ok(v) => v, .Err(e) => return handled_err(e.code, e.message) }
+        put_str(mut pairs, "locator", locator); tool = "preview_video_mark"
+    } else { pairs.push(("show".clone(), if req.arg == "on" { "true".clone() } else { "false".clone() })); tool = "preview_video_pointer" }
+    let reply = call_tool(mut s, req.op.clone(), tool, pairs, false, req.timeout_ms)
+    if req.op == "video-start" {
+        if reply.ok { state.video = req.path.clone(); state.video_start = std.sys.Clock.now(); state.actions = 0; evidence_store(mut s, state) }
+        else { try { std.sys.Fs.remove(state.timeline.clone())? } catch { std.sys.IoError { .. } => () } }
+    }
+    if req.op == "video-stop" && reply.ok { state.video = ""; state.timeline = ""; state.video_mocked = false; evidence_store(mut s, state) }
+    handled_reply(reply)
+}
+
+fn evidence_box(mut s: Session, input: core.Request, tab: str) -> str needs { std.sys.Poll, std.sys.Process, std.sys.Clock } {
+    let req = input.clone()
+    if req.op == "type" && req.arg.len() == 0 { req.arg = ":focus" }
+    if req.arg.len() == 0 || (!evidence_action(req.op.clone()) && req.op != "mark") { return "null" }
+    if req.arg.starts_with("@") || req.op == "press" || req.op == "scroll" { return "null" }
+    let pairs: Vec<(str, str)> = []; put_str(mut pairs, "tabId", tab.clone()); pairs.push(("maxNodes".clone(), "5000".clone()))
+    if !req.arg.starts_with("role=") {
+        let loc = match s.refs.locator(tab, req.arg.clone()) { .Ok(v) => v, .Err(_) => return "null" }
+        put_str(mut pairs, "within", loc)
+    }
+    let reply = call_tool(mut s, "timeline", "scene_query", pairs, false, 200)
+    if !reply.ok { return "null" }
+    let nodes = array_items(reply.data, "nodes")
+    for node in nodes {
+        if req.arg.starts_with("role=") {
+            let role = "role="; role.push(dstr(node.clone(), "role")); role.push("[name="); role.push(q(dstr(node.clone(), "name"))); role.push("]")
+            if role != req.arg { continue }
+        }
+        let box_json = draw(node, "box")
+        if box_json.len() > 0 { return box_json }
+    }
+    "null"
+}
+
+fn evidence_trace_step(mut s: Session, track: EvidenceTrack, capture: bool) -> (bool, str) needs { std.sys.Poll, std.sys.Fs, std.sys.Process, std.sys.Clock } {
+    if track.trace.len() == 0 { return (true, "".clone()) }
+    let okay = true
+    let omitted = "".clone()
+    if capture {
+        omitted = evidence_screenshot_reason(mut s, track.tab.clone())
+        if omitted.len() > 0 {
+            let path = track.trace.clone(); path.push("/step-"); path.push_u64(track.step); path.push(".json")
+            if !runner_write(path, core.reply_line(failure_reply("screenshot_omitted", omitted.clone(), "none", ""))) { okay = false }
+        } else {
+            let path = track.trace.clone(); path.push("/step-"); path.push_u64(track.step); path.push(".png")
+            let reply = call_tool(mut s, "trace", "preview_capture", [("tabId".clone(), q(track.tab.clone())), ("output".clone(), q(path))], false, 1500)
+            if !reply.ok { okay = false }
+        }
+    }
+    let details = call_tool(mut s, "trace", "preview_trace", [("tabId".clone(), q(track.tab.clone()))], false, 1500)
+    if details.ok {
+        let secrets = std.sync.Shared.with_mutex(s.secrets) { mut values => values.clone() }
+        let clean = core.redact_reply_json(details.data, secrets)
+        let console = track.trace.clone(); console.push("/console.json")
+        let requests = track.trace.clone(); requests.push("/requests.json")
+        if !runner_write(console, obj([("consoleEntries".clone(), draw(clean.clone(), "consoleEntries"))])) { okay = false }
+        if !runner_write(requests, obj([("networkEntries".clone(), draw(clean, "networkEntries"))])) { okay = false }
+    } else { okay = false }
+    (okay, omitted)
+}
+
+/// Optional instrumentation leaves the old request path untouched when nothing is active.
+fn handle_request(mut s: Session, line: str) -> Handled needs { std.sys.Poll, std.sys.Fs, std.sys.Process, std.sys.Clock } {
+    let decoded: Option<core.Request> = try { .Some(core.decode_request(std.bytes.of_str(line.clone()).view_of())?) } catch { std.json.Bad { .. } => .None }
+    let req = decoded ?? { return handle_request_inner(mut s, line) }
+    if req.v != core.WIRE_VERSION || req.session != s.name { return handle_request_inner(mut s, line) }
+    if req.secrets.len() > 0 {
+        std.sync.Shared.with_mutex(s.secrets) { mut values => for value in req.secrets { if value.len() > 0 && !values.contains(value) { values.push(value.clone()) } } }
+    }
+    let tab = if req.tab.len() > 0 { req.tab.clone() } else { s.tab.clone() }
+    let before = evidence_track(s, tab)
+    let enabled = before.timeline.len() > 0 || before.trace.len() > 0
+    let started = std.sys.Clock.now()
+    let navigation = req.op == "goto" || req.op == "reload" || req.op == "back" || req.op == "forward"
+    let previous_document = if navigation && before.mock_documents.len() > 0 { privacy_document(mut s, tab.clone()) } else { "".clone() }
+    let box_json = if enabled { evidence_box(mut s, req, tab) } else { "null" }
+    let closing = req.op == "close" || req.op == "tab-close"
+    let captured_result = if closing && before.trace.len() > 0 { evidence_trace_step(mut s, before, true) } else { (true, "".clone()) }
+    let captured = captured_result.0
+    let closing_omitted = captured_result.1
+    let adjusted = req.clone()
+    let blocked = false
+    if enabled && req.timeout_ms > 0 {
+        let left = core.remaining_ms(req.timeout_ms, core.elapsed_ms(started, std.sys.Clock.now()))
+        if left < core.MIN_BUDGET_MS { blocked = true }
+        adjusted.timeout_ms = left
+    }
+    let result = if blocked { handled_err("timeout", "Evidence observation exhausted the command deadline before dispatch") } else { handle_request_inner(mut s, if enabled { core.encode_request(adjusted) } else { line }) }
+    let reply = core.parse_reply(result.line.clone())
+    let warning = if before.timeline.len() > 0 && reply.ok { recording_input_warning(mut s, req, tab.clone()) } else { "".clone() }
+    let observed = evidence_track(s, tab)
+    if before.mocked || observed.mocked || (req.op == "route" && reply.ok) { evidence_remember_mock(mut s, tab.clone()) }
+    if navigation && reply.ok && !observed.mocked && before.mock_documents.len() > 0 {
+        let current_document = privacy_document(mut s, tab.clone())
+        let clean = evidence_track(s, tab)
+        clean.mock_documents = core.clean_mock_navigation(clean.mock_documents.clone(), previous_document, current_document, before.mocked || observed.mocked)
+        evidence_store(mut s, clean)
+    }
+    let after = evidence_track(s, tab)
+    let page_mocked = if before.video.len() > 0 || after.video.len() > 0 { before.video_mocked || after.video_mocked } else { evidence_page_mocked(mut s, tab.clone()) }
+    let mocked = before.mocked || after.mocked || before.video_mocked || after.video_mocked || page_mocked || (req.op == "route" && reply.ok)
+    if mocked { reply.data = core.mock_data(reply.data.clone()); result.line = core.reply_line(reply) }
+    let video = if after.timeline.len() > 0 { after.clone() } else { before.clone() }
+    let trace = if after.trace.len() > 0 { after.clone() } else { before.clone() }
+    let secrets = std.sync.Shared.with_mutex(s.secrets) { mut values => values.clone() }
+    let saved = true
+    let note = closing_omitted.clone()
+    if video.timeline.len() > 0 {
+        if warning.len() > 0 { reply.data = privacy_warning_data(reply.data.clone(), warning.clone()); result.line = core.reply_line(reply); reply.report = core.report_with_target(if reply.report.len() > 0 { reply.report.clone() } else { core.report_json([], "", .None, 0) }, warning.clone()) }
+        let row = core.timeline_line(core.elapsed_ms(video.video_start, std.sys.Clock.now()), req, box_json, reply, mocked, secrets)
+        if !evidence_append(video.timeline.clone(), row) { saved = false }
+    }
+    if trace.trace.len() > 0 {
+        let path = trace.trace.clone(); path.push("/timeline.jsonl")
+        let row = core.timeline_line(core.elapsed_ms(trace.trace_start, std.sys.Clock.now()), req, box_json, reply, mocked, secrets)
+        if !evidence_append(path, row) { saved = false }
+        if !closing {
+            let stepped = evidence_trace_step(mut s, trace, true)
+            if !stepped.0 { saved = false }
+            if stepped.1.len() > 0 {
+                note = stepped.1.clone()
+                let omitted_reply = failure_reply("screenshot_omitted", note.clone(), "none", "")
+                let omission_row = core.timeline_line(core.elapsed_ms(trace.trace_start, std.sys.Clock.now()), req, box_json, omitted_reply, mocked, secrets)
+                if !evidence_append(path.clone(), omission_row) { saved = false }
+            }
+        }
+        if !captured { saved = false }
+        let current = evidence_track(s, tab)
+        current.step += 1; evidence_store(mut s, current)
+    }
+    if closing && reply.ok { let current = evidence_track(s, tab); current.video = ""; current.timeline = ""; current.trace = ""; current.mocked = false; current.video_mocked = false; current.mock_documents = []; evidence_store(mut s, current) }
+    if !saved || note.len() > 0 || warning.len() > 0 {
+        let r = core.parse_reply(result.line.clone())
+        let reason = if !saved { "evidence: incomplete; a timeline or trace step could not be saved".clone() } else if note.len() > 0 { note.clone() } else { warning.clone() }
+        r.report = core.report_with_target(if r.report.len() > 0 { r.report.clone() } else { core.report_json([], "", .None, 0) }, reason)
+        result.line = core.reply_line(r)
+    }
+    result
+}
+
+test "evidence and mock commands share public parser validation" {
+    let examples: Vec<Vec<str>> = [
+        ["video-start", "/tmp/proof.mp4"], ["video-stop"], ["mark", "e1"], ["pointer", "on"],
+        ["trace-start", "/tmp/proof-trace"], ["trace-stop"],
+        ["route", "https://example.test/api*", "--body", "", "--status", "201"],
+        ["route", "https://example.test/api*", "--body-file", "/tmp/body.txt"],
+        ["route", "https://example.test/api*", "--abort"], ["route-list"], ["unroute"],
+    ]
+    for words in examples { let a = parse_args(words); assert a.err == ""; assert validate_op_args(a).is_none() }
+    assert validate_op_args(parse_args(["pointer", "maybe"])).is_some()
+    assert parse_args(["route", "https://example.test/*", "--resource-type", "image", "--abort"]).err.len() > 0
+}
+
+fn evidence_finish(mut s: Session) needs { std.sys.Poll, std.sys.Fs, std.sys.Process, std.sys.Clock } {
+    let tracks = std.sync.Shared.with_mutex(s.evidence) { mut tracks => tracks.clone() }
+    for track in tracks {
+        if s.engine_dead { continue }
+        if track.video.len() > 0 {
+            let req = core.Request.of("video-stop"); req.tab = track.tab.clone(); req.session = s.name.clone(); req.timeout_ms = 5000
+            let _ = handle_request(mut s, core.encode_request(req))
+        }
+        if track.trace.len() > 0 {
+            let req = core.Request.of("trace-stop"); req.tab = track.tab.clone(); req.session = s.name.clone(); req.timeout_ms = 5000
+            let _ = handle_request(mut s, core.encode_request(req))
+        }
+    }
+}

@@ -1,0 +1,680 @@
+namespace bkit
+
+/// Parsed argv.
+pub struct Args {
+    pub op: str,
+    pub positionals: Vec<str>,
+    pub session: str,
+    pub session_given: bool,
+    pub json: bool,
+    pub raw: bool,
+    pub interactive: bool,
+    pub all: bool,
+    pub within: str,
+    pub submit: bool,
+    pub clear: bool,
+    pub dom: bool,
+    pub native: bool,
+    pub regex: str,
+    pub width: i64,
+    pub height: i64,
+    pub timeout_ms: u64,
+    pub filename: str,
+    pub upload_root: str,
+    pub root: str,
+    pub isolated: bool,
+    pub persistent: bool,
+    pub trust_localhost: bool,
+    pub hold_dialogs: bool,
+    pub full_page: bool,
+    pub download_dir: str,
+    pub lock_origin: str,
+    pub env_name: str,
+    pub env_value: str,
+    pub environment: Vec<(str, str)>,
+    pub internal: bool,
+    pub nesting: u64,
+    pub script_secrets: Vec<str>,
+    pub script_line: u64,
+    pub script_command: str,
+    pub workers: u64,
+    pub report_dir: str,
+    pub body: str,
+    pub body_file: str,
+    pub status_code: i64,
+    pub abort_route: bool,
+    pub no_wait: bool,
+    pub no_report: bool,
+    pub tab: str,
+    pub state: str,
+    pub err: str,
+    pub flags: Vec<str>,
+}
+
+pub fn Args.new() -> Args {
+    Args {
+        op: "",
+        positionals: [],
+        session: "",
+        session_given: false,
+        json: false,
+        raw: false,
+        interactive: false,
+        all: false,
+        within: "",
+        submit: false,
+        clear: false,
+        dom: false,
+        native: false,
+        regex: "",
+        width: 0,
+        height: 0,
+        timeout_ms: core.DEFAULT_TIMEOUT_MS,
+        filename: "",
+        upload_root: "",
+        root: "",
+        isolated: false,
+        persistent: false,
+        trust_localhost: false,
+        hold_dialogs: false,
+        full_page: false,
+        download_dir: "",
+        lock_origin: "",
+        env_name: "",
+        env_value: "",
+        environment: [],
+        internal: false,
+        nesting: 0,
+        script_secrets: [],
+        script_line: 0,
+        script_command: "",
+        workers: 4,
+        report_dir: "bkit-results",
+        body: "",
+        body_file: "",
+        status_code: 200,
+        abort_route: false,
+        no_wait: false,
+        no_report: false,
+        tab: "",
+        state: "",
+        err: "",
+        flags: [],
+    }
+}
+
+fn to_u64(text: str) -> Option<u64> {
+    try {
+        .Some(std.num.parse_u64(text)?)
+    } catch {
+        std.Malformed { .. } => .None,
+        std.Overflow { .. } => .None,
+    }
+}
+
+fn to_i64(text: str) -> Option<i64> {
+    try {
+        .Some(std.num.parse_i64(text)?)
+    } catch {
+        std.Malformed { .. } => .None,
+        std.Overflow { .. } => .None,
+    }
+}
+
+/// Value for a flag that takes one: either `--flag=value` or `--flag value`.
+fn flag_value(argv: Vec<str>, i: u64, arg: str, prefix_len: u64, inline: bool) -> Option<str> {
+    if inline {
+        return .Some(arg[prefix_len..].clone())
+    }
+    if i + 1 < argv.len() && !argv[i + 1].starts_with("--") {
+        return .Some(argv[i + 1].clone())
+    }
+    .None
+}
+
+pub fn parse_args(argv: Vec<str>) -> Args {
+    let a = Args.new()
+    // Preserve the requested error format even if an earlier option is invalid.
+    for j in 0..argv.len() {
+        if argv[j] == "--" { break }
+        if argv[j] == "--json" { a.json = true }
+    }
+    let i: u64 = 0
+    while i < argv.len() {
+        let arg = argv[i].clone()
+        if arg == "--" {
+            i += 1
+            while i < argv.len() {
+                if a.op.len() == 0 { a.op = argv[i].clone() } else { a.positionals.push(argv[i].clone()) }
+                i += 1
+            }
+            break
+        }
+        if arg == "--interactive" { a.flags.push("interactive"); a.interactive = true; i += 1; continue() }
+        if arg == "--all" { a.flags.push("all"); a.all = true; i += 1; continue() }
+        if arg == "--within" || arg.starts_with("--within=") {
+            let inline = arg != "--within"
+            a.flags.push("within")
+            match flag_value(argv, i, arg, 9, inline) {
+                .Some(v) => a.within = v,
+                .None => { a.err = "option --within needs a value"; return a },
+            }
+            i += if inline { 1 } else { 2 }
+            continue()
+        }
+        if arg == "-h" || arg == "--help" {
+            if a.positionals.len() > 0 || a.flags.len() > 0 || i + 1 < argv.len() {
+                a.err = "--help must be used alone or directly after a command; use -- for literal text"
+                return a
+            }
+            if a.op.len() > 0 { a.positionals = [a.op.clone()] }
+            a.op = "help"
+            i += 1
+            continue()
+        }
+        if arg == "--version" || arg == "-V" {
+            a.op = "version"
+            i += 1
+            continue()
+        }
+        if arg.starts_with("--") {
+            let name = arg[2..].clone()
+            let end = name.len()
+            for n in 0..name.len() {
+                if name.byte(n) == '=' && end == name.len() { end = n }
+            }
+            a.flags.push(name[0..end].clone())
+        } else if arg == "-s" || arg.starts_with("-s=") {
+            a.flags.push("session")
+        }
+        if arg == "--abort" { a.abort_route = true; i += 1; continue() }
+        if arg == "--body" || arg.starts_with("--body=") {
+            let inline = arg != "--body"
+            match flag_value(argv, i, arg, 7, inline) { .Some(v) => a.body = v, .None => { a.err = "--body needs a value"; return a } }
+            i += if inline { 1 } else { 2 }; continue()
+        }
+        if arg == "--body-file" || arg.starts_with("--body-file=") {
+            let inline = arg != "--body-file"
+            match flag_value(argv, i, arg, 12, inline) { .Some(v) => a.body_file = v, .None => { a.err = "--body-file needs a value"; return a } }
+            i += if inline { 1 } else { 2 }; continue()
+        }
+        if arg == "--status" || arg.starts_with("--status=") {
+            let inline = arg != "--status"
+            match flag_value(argv, i, arg, 9, inline) {
+                .Some(v) => match to_i64(v) { .Some(n) => a.status_code = n, .None => { a.err = "--status needs an integer"; return a } },
+                .None => { a.err = "--status needs a value"; return a },
+            }
+            i += if inline { 1 } else { 2 }; continue()
+        }
+        if arg == "--not" { a.clear = true; i += 1; continue() }
+        if arg == "--hold-dialogs" { a.hold_dialogs = true; i += 1; continue() }
+        if arg == "--full-page" { a.full_page = true; i += 1; continue() }
+        if arg == "--workers" || arg.starts_with("--workers=") {
+            let inline = arg != "--workers"
+            match flag_value(argv, i, arg, 10, inline) {
+                .Some(v) => match to_u64(v) { .Some(n) => a.workers = n, .None => { a.err = "--workers needs a positive integer"; return a } },
+                .None => { a.err = "--workers needs a value"; return a },
+            }
+            i += if inline { 1 } else { 2 }; continue()
+        }
+        if arg == "--report" || arg.starts_with("--report=") {
+            let inline = arg != "--report"
+            match flag_value(argv, i, arg, 9, inline) { .Some(v) => a.report_dir = v, .None => { a.err = "--report needs a value"; return a } }
+            i += if inline { 1 } else { 2 }; continue()
+        }
+        if arg == "--isolated" { a.isolated = true; i += 1; continue() }
+        if arg == "--persistent" { a.persistent = true; i += 1; continue() }
+        if arg == "--trust-localhost" { a.trust_localhost = true; i += 1; continue() }
+        if arg == "--download-dir" || arg.starts_with("--download-dir=") {
+            let inline = arg != "--download-dir"
+            match flag_value(argv, i, arg, 15, inline) {
+                .Some(v) => a.download_dir = v,
+                .None => { a.err = "option --download-dir needs a value"; return a },
+            }
+            i += if inline { 1 } else { 2 }
+            continue()
+        }
+        if arg == "--json" {
+            a.json = true
+            i += 1
+            continue()
+        }
+        if arg == "--raw" {
+            a.raw = true
+            i += 1
+            continue()
+        }
+        if arg == "--submit" {
+            a.submit = true
+            i += 1
+            continue()
+        }
+        if arg == "--clear" {
+            a.clear = true
+            i += 1
+            continue()
+        }
+        if arg == "--dom" {
+            a.dom = true
+            i += 1
+            continue()
+        }
+        if arg == "--native" {
+            a.native = true
+            i += 1
+            continue()
+        }
+        if arg == "--no-wait" {
+            a.no_wait = true
+            i += 1
+            continue()
+        }
+        if arg == "--no-report" {
+            a.no_report = true
+            i += 1
+            continue()
+        }
+        if arg == "--env" || arg.starts_with("--env=") {
+            let inline = arg != "--env"
+            match flag_value(argv, i, arg, 6, inline) {
+                .Some(v) => a.env_name = v,
+                .None => { a.err = "option --env needs a value"; return a },
+            }
+            if inline {
+                i += 1
+            } else {
+                i += 2
+            }
+            continue()
+        }
+        if arg == "-s" || arg == "--session" || arg.starts_with("-s=") || arg.starts_with("--session=") {
+            let inline = arg.starts_with("-s=") || arg.starts_with("--session=")
+            let prefix: u64 = if arg.starts_with("-s=") { 3 } else { 10 }
+            let value: Option<str> = if arg == "-s" || arg == "--session" {
+                flag_value(argv, i, arg, 0, false)
+            } else {
+                flag_value(argv, i, arg, prefix, inline)
+            }
+            match value {
+                .None => {
+                    a.err = "option -s/--session needs a value"
+                    return a
+                },
+                .Some(v) => a.session = v,
+            }
+            a.session_given = true
+            if inline {
+                i += 1
+            } else {
+                i += 2
+            }
+            continue()
+        }
+        if arg == "--timeout" || arg.starts_with("--timeout=") {
+            let inline = arg != "--timeout"
+            match flag_value(argv, i, arg, 10, inline) {
+                .None => {
+                    a.err = "option --timeout needs a value"
+                    return a
+                },
+                .Some(text) => match to_u64(text) {
+                    .Some(n) => a.timeout_ms = n,
+                    .None => {
+                        a.err = "invalid value for --timeout"
+                        return a
+                    },
+                },
+            }
+            if inline {
+                i += 1
+            } else {
+                i += 2
+            }
+            continue()
+        }
+        if arg == "--width" || arg.starts_with("--width=") {
+            let inline = arg != "--width"
+            match flag_value(argv, i, arg, 8, inline) {
+                .None => {
+                    a.err = "option --width needs a value"
+                    return a
+                },
+                .Some(text) => match to_i64(text) {
+                    .Some(n) => a.width = n,
+                    .None => {
+                        a.err = "invalid value for --width"
+                        return a
+                    },
+                },
+            }
+            if inline {
+                i += 1
+            } else {
+                i += 2
+            }
+            continue()
+        }
+        if arg == "--height" || arg.starts_with("--height=") {
+            let inline = arg != "--height"
+            match flag_value(argv, i, arg, 9, inline) {
+                .None => {
+                    a.err = "option --height needs a value"
+                    return a
+                },
+                .Some(text) => match to_i64(text) {
+                    .Some(n) => a.height = n,
+                    .None => {
+                        a.err = "invalid value for --height"
+                        return a
+                    },
+                },
+            }
+            if inline {
+                i += 1
+            } else {
+                i += 2
+            }
+            continue()
+        }
+        if arg == "--tab" || arg.starts_with("--tab=") {
+            let inline = arg != "--tab"
+            match flag_value(argv, i, arg, 6, inline) {
+                .None => {
+                    a.err = "option --tab needs a value"
+                    return a
+                },
+                .Some(v) => a.tab = v,
+            }
+            if inline {
+                i += 1
+            } else {
+                i += 2
+            }
+            continue()
+        }
+        if arg == "--regex" || arg.starts_with("--regex=") {
+            let inline = arg != "--regex"
+            match flag_value(argv, i, arg, 8, inline) {
+                .None => {
+                    a.err = "option --regex needs a value"
+                    return a
+                },
+                .Some(v) => a.regex = v,
+            }
+            if inline {
+                i += 1
+            } else {
+                i += 2
+            }
+            continue()
+        }
+        if arg == "--filename" || arg.starts_with("--filename=") {
+            let inline = arg != "--filename"
+            match flag_value(argv, i, arg, 11, inline) {
+                .None => {
+                    a.err = "option --filename needs a value"
+                    return a
+                },
+                .Some(v) => a.filename = v,
+            }
+            if inline {
+                i += 1
+            } else {
+                i += 2
+            }
+            continue()
+        }
+        if arg == "--root" || arg.starts_with("--root=") {
+            let inline = arg != "--root"
+            match flag_value(argv, i, arg, 7, inline) {
+                .Some(v) => a.root = v,
+                .None => { a.err = "option --root needs a value"; return a },
+            }
+            i += if inline { 1 } else { 2 }
+            continue()
+        }
+        if arg == "--upload-root" || arg.starts_with("--upload-root=") {
+            let inline = arg != "--upload-root"
+            match flag_value(argv, i, arg, 14, inline) {
+                .None => {
+                    a.err = "option --upload-root needs a value"
+                    return a
+                },
+                .Some(v) => a.upload_root = v,
+            }
+            if inline {
+                i += 1
+            } else {
+                i += 2
+            }
+            continue()
+        }
+        if arg == "--lock-origin" || arg.starts_with("--lock-origin=") {
+            let inline = arg != "--lock-origin"
+            match flag_value(argv, i, arg, 14, inline) {
+                .None => {
+                    a.err = "option --lock-origin needs a value"
+                    return a
+                },
+                .Some(v) => a.lock_origin = v,
+            }
+            if inline {
+                i += 1
+            } else {
+                i += 2
+            }
+            continue()
+        }
+        // Internal flag used when spawning the session daemon; not advertised in help.
+        if arg == "--state" || arg.starts_with("--state=") {
+            let inline = arg != "--state"
+            match flag_value(argv, i, arg, 8, inline) {
+                .None => {
+                    a.err = "option --state needs a value"
+                    return a
+                },
+                .Some(v) => a.state = v,
+            }
+            if inline {
+                i += 1
+            } else {
+                i += 2
+            }
+            continue()
+        }
+        if arg.len() > 1 && arg.byte(0) == '-' {
+            // A negative integer is a positional (e.g. `scroll 0 -600`), not an option.
+            let numeric = match to_i64(arg.clone()) {
+                .Some(_) => true,
+                .None => false,
+            }
+            if !numeric {
+                let msg = "unknown option `"
+                msg.push(arg)
+                msg.push("`; use `--` before text starting with `-`; run `bkit --help` to see usage")
+                a.err = msg
+                return a
+            }
+        }
+        if a.op.len() == 0 {
+            a.op = arg.clone()
+            i += 1
+            continue()
+        }
+        a.positionals.push(arg.clone())
+        i += 1
+    }
+    a
+}
+
+test "option terminator keeps help and JSON text positional" {
+    let a = parse_args(["fill", "#i", "--", "--help"])
+    assert a.op == "fill"
+    assert a.positionals == ["#i", "--help"]
+    assert a.err == ""
+    let b = parse_args(["type", "--", "--json"])
+    assert !b.json
+    assert b.positionals == ["--json"]
+    let c = parse_args(["--", "fill", "#i", "--help"])
+    assert c.op == "fill"
+    assert c.positionals == ["#i", "--help"]
+    assert parse_args(["fill", "#i", "--bogus"]).err.contains("use `--`")
+}
+
+test "page flags parse with separate or inline within" {
+    let a = parse_args(["snapshot", "--interactive", "--all", "--within", "#section"])
+    assert a.interactive && a.all
+    assert a.within == "#section"
+    assert a.flags == ["interactive", "all", "within"]
+    assert parse_args(["find", "hello", "--within=e1"]).within == "e1"
+    assert parse_args(["snapshot", "--within"]).err.len() > 0
+}
+
+test "global flags parse into Args" {
+    let a = parse_args(["--json", "--raw", "--timeout", "2500", "-s", "e2e", "--tab=t2", "--width", "1280", "--height", "800", "--filename", "/tmp/a.png", "--upload-root", "/tmp/up", "--lock-origin", "https://example.com", "open", "about:blank"])
+    assert a.err == ""
+    assert a.op == "open"
+    assert a.positionals.len() == 1
+    assert a.positionals[0] == "about:blank"
+    assert a.json
+    assert a.raw
+    assert a.timeout_ms == 2500
+    assert a.session == "e2e"
+    assert a.session_given
+    assert a.tab == "t2"
+    assert a.width == 1280
+    assert a.height == 800
+    assert a.filename == "/tmp/a.png"
+    assert a.upload_root == "/tmp/up"
+    assert a.lock_origin == "https://example.com"
+    assert !a.dom
+    assert !a.native
+}
+
+test "--dom and --native parse and negative numbers stay positional" {
+    let a = parse_args(["click", "e1", "--dom"])
+    assert a.err == ""
+    assert a.op == "click"
+    assert a.dom
+    assert !a.native
+    let b = parse_args(["hover", "#x", "--native"])
+    assert b.err == ""
+    assert b.native
+    assert !b.dom
+    let c = parse_args(["scroll", "0", "-600"])
+    assert c.err == ""
+    assert c.op == "scroll"
+    assert c.positionals.len() == 2
+    assert c.positionals[1] == "-600"
+}
+
+test "flag forms with equals and --session" {
+    let a = parse_args(["-s=staging", "list"])
+    assert a.err == ""
+    assert a.session == "staging"
+    assert a.session_given
+    assert a.op == "list"
+    let b = parse_args(["--session", "work", "--timeout=0", "--width=640", "--height=480", "--filename=/tmp/b.png", "--upload-root=/tmp/u", "--lock-origin=https://x.test", "--tab", "t1", "status"])
+    assert b.err == ""
+    assert b.session == "work"
+    assert b.timeout_ms == 0
+    assert b.width == 640
+    assert b.height == 480
+    assert b.filename == "/tmp/b.png"
+    assert b.upload_root == "/tmp/u"
+    assert b.lock_origin == "https://x.test"
+    assert b.tab == "t1"
+    assert b.op == "status"
+}
+
+test "help rejects arguments it would silently discard" {
+    assert parse_args(["fill", "#i", "--help"]).err.len() > 0
+    assert parse_args(["--help", "click"]).err.len() > 0
+    assert parse_args(["click", "--help"]).err == ""
+    assert parse_args(["click", "--help", "e1"]).err.len() > 0
+}
+
+test "local root parses separate and inline values" {
+    assert parse_args(["open", "--root", "/tmp/app"]).root == "/tmp/app"
+    assert parse_args(["open", "--root=/tmp/app"]).root == "/tmp/app"
+    assert parse_args(["open", "--root"]).err.len() > 0
+}
+
+test "profile and download options parse" {
+    let a = parse_args(["open", "--persistent", "--download-dir=/tmp/files"])
+    assert a.persistent && a.download_dir == "/tmp/files"
+    assert parse_args(["tab-new", "--isolated"]).isolated
+    assert parse_args(["open", "--download-dir", "/tmp/files"]).download_dir == "/tmp/files"
+    assert parse_args(["open", "--download-dir"]).err.len() > 0
+}
+
+test "help and version flags" {
+    let h = parse_args(["-h"])
+    assert h.op == "help"
+    let help = parse_args(["--help"])
+    assert help.op == "help"
+    let v = parse_args(["--version"])
+    assert v.op == "version"
+}
+
+test "invalid args set err" {
+    let missing = parse_args(["--timeout"])
+    assert missing.err.len() > 0
+    let bad = parse_args(["--timeout", "nope", "list"])
+    assert bad.err.len() > 0
+    let bad_width = parse_args(["--width", "wide", "open"])
+    assert bad_width.err.len() > 0
+    let unknown = parse_args(["--bogus", "list"])
+    assert unknown.err.len() > 0
+}
+
+test "empty positional argument does not crash the option scan" {
+    let a = parse_args(["eval", ""])
+    assert a.err == ""
+    assert a.op == "eval"
+    assert a.positionals.len() == 1
+    assert a.positionals[0] == ""
+}
+
+test "empty session value is recorded as given" {
+    let a = parse_args(["-s", "", "list"])
+    assert a.err == ""
+    assert a.session_given
+    assert a.session == ""
+}
+
+test "--clear parses as a flag" {
+    let a = parse_args(["console", "--clear"])
+    assert a.err == ""
+    assert a.op == "console"
+    assert a.clear
+    let b = parse_args(["requests"])
+    assert b.err == ""
+    assert !b.clear
+}
+
+test "help retains its target and JSON survives early parse failures" {
+    let a = parse_args(["help", "snapshot"])
+    assert a.op == "help"
+    assert a.positionals == ["snapshot"]
+    let b = parse_args(["snapshot", "--help"])
+    assert b.op == "help"
+    assert b.positionals == ["snapshot"]
+    let c = parse_args(["--bogus", "--json"])
+    assert c.json
+    assert c.err.len() > 0
+    let d = parse_args(["open", "--width=0"])
+    assert d.flags == ["width"]
+    let e = parse_args(["open", "--filename", "--json"])
+    assert e.err.len() > 0
+    assert e.json
+}
+
+test "timeout defaults to 15000 ms and --timeout 0 means unlimited" {
+    let a = parse_args(["status"])
+    assert a.timeout_ms == 15000
+    let b = parse_args(["--timeout", "0", "status"])
+    assert b.timeout_ms == 0
+    let c = parse_args(["--timeout=250", "status"])
+    assert c.timeout_ms == 250
+}

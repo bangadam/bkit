@@ -1,0 +1,141 @@
+namespace bkit
+
+fn validate_output_path(a: Args) -> Option<str> needs { std.sys.Fs } {
+    if (a.op == "screenshot" || a.op == "find") && a.filename.len() > 0 {
+        let resolved = absolute_output_path(a.filename.clone())
+        let exists: bool = try { std.sys.Fs.exists(resolved.clone())? } catch { std.sys.IoError { .. } => false }
+        if exists {
+            let msg = "output file already exists: "; msg.push(resolved); msg.push(" (refusing to overwrite; choose a new --filename)")
+            return .Some(msg)
+        }
+    }
+    .None
+}
+
+struct PreparedScript { lines: Vec<Args>, error: str, secrets: Vec<str> }
+
+fn script_one_line(text: str) -> str {
+    let quoted = quote_page(text)
+    quoted[1..(quoted.len() - 1)].clone()
+}
+
+fn script_diagnostic(number: u64, command: str, reason: str, secrets: Vec<str>) -> str {
+    let message = "line "; message.push_u64(number); message.push(": "); message.push(script_one_line(command)); message.push(": "); message.push(script_one_line(reason))
+    for value in secrets { message = redact_value(message, value) }
+    message
+}
+
+fn script_preparation_error(out: PreparedScript, line: core.ScriptLine) -> PreparedScript {
+    let result = out.clone()
+    result.error = script_diagnostic(line.number, std.text.join(line.words.clone(), " "), out.error.clone(), out.secrets.clone())
+    result
+}
+
+fn script_failed_reply(a: Args, reply: core.Reply, elapsed: u64) -> core.Reply {
+    if reply.ok || a.script_line == 0 { return reply.clone() }
+    let result = reply.clone()
+    let reason = ""
+    if a.op == "expect" && a.positionals.len() == 2 {
+        reason.push("expect "); reason.push(a.positionals[0].clone()); reason.push(" "); reason.push(quote_page(a.positionals[1].clone()))
+        if a.clear { reason.push(" to be absent") }
+        reason.push(" not proved after "); reason.push_u64(elapsed); reason.push(" ms (timeout "); reason.push_u64(a.timeout_ms); reason.push(" ms); ")
+    }
+    reason.push(reply.message.clone())
+    result.message = script_diagnostic(a.script_line, a.script_command.clone(), reason, a.script_secrets.clone())
+    result
+}
+
+fn prepare_script(lines: Vec<core.ScriptLine>, base: Args) -> PreparedScript needs { std.sys.Env, std.sys.Fs } {
+    let out = PreparedScript { lines: [], error: "", secrets: [] }
+    for line in lines {
+        let names = core.script_variables(line.words.clone())
+        let values: Vec<str> = []
+        for name in names { values.push(std.sys.Env.var_non_empty(name) ?? "") }
+        let expanded = core.expand_script(line.words.clone(), names, values)
+        for secret in expanded.secrets { if !out.secrets.contains(secret) { out.secrets.push(secret.clone()) } }
+        if expanded.error.len() > 0 { out.error = expanded.error.clone(); return script_preparation_error(out, line) }
+        let a = parse_args(expanded.words.clone())
+        a.script_line = line.number
+        a.nesting = base.nesting + 1
+        a.script_command = std.text.join(line.words.clone(), " ")
+        if a.err.len() > 0 { out.error = a.err.clone(); return script_preparation_error(out, line) }
+        if lookup_command(a.op).is_none() { out.error = unknown_command_message(a.op.clone()); return script_preparation_error(out, line) }
+        if validate_op_args(a) is .Some(msg) { out.error = msg; return script_preparation_error(out, line) }
+        if base.op == "test" && (a.session_given || a.persistent) { out.error = "test cases cannot override worker sessions or use persistent profiles"; return script_preparation_error(out, line) }
+        if !a.session_given { a.session = session_name(base); a.session_given = true }
+        if !core.valid_session_name(a.session) { out.error = "invalid script session name"; return script_preparation_error(out, line) }
+        if !a.flags.contains("timeout") { a.timeout_ms = base.timeout_ms }
+        a = capture_command_environment(a)
+        // Capture for cross-step redaction; only the executor resolves --env for a command.
+        for entry in a.environment { if entry.1.len() > 0 && !out.secrets.contains(entry.1) { out.secrets.push(entry.1.clone()) } }
+        out.lines.push(a)
+    }
+    for i in 0..out.lines.len() { out.lines[i].script_secrets = out.secrets.clone() }
+    out
+}
+
+fn script_read(path: str, cases: bool) -> core.Script needs { std.sys.Fs } {
+    let text: Option<str> = try { .Some(std.sys.Fs.read_text(path)?) } catch { std.sys.IoError { .. } => .None, std.Malformed { .. } => .None }
+    match text { .Some(s) => core.parse_script(s, cases), .None => core.Script { preparation: [], cases: [], error: "cannot read script file" } }
+}
+
+/// Internal worker calls use the same complete executor as terminal commands.
+fn script_exchange_at(a: Args, root: str, session: str) -> core.Reply needs { std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Net, std.sys.Unix, std.sys.Poll } {
+    execute_parsed_command(a, root, session).reply
+}
+
+fn execute_script(lines: Vec<Args>, silent: bool) -> CommandExecution needs { std.sys.Env, std.sys.Fs, std.sys.Stdio, std.sys.Process, std.sys.Clock, std.sys.Net, std.sys.Unix, std.sys.Poll } {
+    let result = CommandExecution { args: Args.new(), reply: failure_reply("usage", "script has no commands", "none", ""), output: "", error: "", exit: 2, driver: false }
+    let mocked = false
+    for i in 0..lines.len() {
+        let a = lines[i].clone(); a.no_report = i + 1 < lines.len()
+        result = execute_parsed_command(a, state_root(), session_name(a))
+        mocked = core.script_mock_seen(mocked, a.op.clone(), result.reply.ok, result.reply.data.clone())
+        if mocked {
+            result.reply.data = core.mock_data(result.reply.data.clone())
+            if a.json || a.raw { result.output = command_text(result.args, result.reply, session_name(a)) }
+            else { let marked = "[mock] "; marked.push(result.output.clone()); result.output = marked }
+        }
+        if !silent && (!result.reply.ok || i + 1 == lines.len()) { let _ = emit_command(result) }
+        if !result.reply.ok { return result }
+    }
+    result
+}
+
+test "script failure gives line command expectation budget and redacted reason" {
+    let a = Args.new()
+    a.op = "expect"; a.positionals = ["text", "private-value"]; a.timeout_ms = 700
+    a.script_line = 7; a.script_command = "expect text private-value"; a.script_secrets = ["private-value"]
+    let r = script_failed_reply(a, failure_reply("timeout", "private-value not found", "none", ""), 702)
+    assert r.message.contains("line 7")
+    assert r.message.contains("expect text")
+    assert r.message.contains("702 ms")
+    assert r.message.contains("timeout 700 ms")
+    assert r.message.contains("[redacted]")
+    assert !r.message.contains("private-value")
+    assert r.code == "timeout"
+}
+
+test "unknown script command retains ordinary suggestion and line number" {
+    let line = core.ScriptLine { number: 4, words: ["clik", "#b"] }
+    let out = script_preparation_error(PreparedScript { lines: [], error: unknown_command_message("clik"), secrets: [] }, line)
+    assert out.error.contains("line 4: clik #b")
+    assert out.error.contains("unknown command")
+    assert out.error.contains("bkit click")
+}
+
+fn run_script_command(a: Args) -> CommandExecution needs { std.sys.Env, std.sys.Fs, std.sys.Stdio, std.sys.Process, std.sys.Clock, std.sys.Net, std.sys.Unix, std.sys.Poll } {
+    let root = state_root(); let session = session_name(a)
+    let script = script_read(a.positionals[0].clone(), false)
+    if script.error.len() > 0 {
+        let message = if script.error.starts_with("line ") { script_one_line(script.error.clone()) } else { script_diagnostic(1, "run", script.error.clone(), a.script_secrets.clone()) }
+        return command_finish(a, failure_reply("usage", message, "none", ""), 2, root, session, 0)
+    }
+    let prepared = prepare_script(script.preparation, a)
+    if prepared.error.len() > 0 { return command_finish(a, failure_reply("usage", prepared.error, "none", ""), 2, root, session, 0) }
+    execute_script(prepared.lines, true)
+}
+
+fn run_script_file(a: Args) -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Stdio, std.sys.Process, std.sys.Clock, std.sys.Net, std.sys.Unix, std.sys.Poll } {
+    emit_command(run_script_command(a))
+}

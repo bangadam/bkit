@@ -1,0 +1,180 @@
+namespace core
+
+pub struct MediaReservation { pub ticket: u64, pub tab: str, pub op: str }
+pub struct SessionMedia { pub routes: Vec<str>, pub videos: Vec<str>, pending: Vec<MediaReservation> }
+pub struct MediaRefusal { pub code: str, pub message: str }
+
+pub fn SessionMedia.new() -> SessionMedia { SessionMedia { routes: [], videos: [], pending: [] } }
+
+pub fn media_control(op: str) -> bool {
+    op == "route" || op == "unroute" || op == "route-list" || op == "video-start" || op == "video-stop"
+}
+
+/// Only the central loop owns this state; pending starts reserve their category immediately.
+pub fn SessionMedia.admit(mut state: SessionMedia, ticket: u64, tab: str, op: str) -> Option<MediaRefusal> {
+    let routes = state.routes.len() > 0
+    let videos = state.videos.len() > 0
+    for pending in state.pending {
+        if pending.op == "route" { routes = true }
+        if pending.op == "video-start" { videos = true }
+    }
+    if op == "route" && videos { return .Some(MediaRefusal { code: "recording_active", message: "Cannot install a route while any tab in this session is recording or starting a recording; stop recording first" }) }
+    if op == "video-start" && routes { return .Some(MediaRefusal { code: "mock_active", message: "Cannot record while any tab in this session has an active or pending route; unroute first" }) }
+    if media_control(op) { state.pending.push(MediaReservation { ticket, tab: tab.clone(), op: op.clone() }) }
+    .None
+}
+
+fn media_set(mut tabs: Vec<str>, tab: str, active: bool) {
+    let kept: Vec<str> = []
+    for value in tabs { if value != tab { kept.push(value.clone()) } }
+    if active { kept.push(tab.clone()) }
+    tabs = kept
+}
+
+pub fn SessionMedia.complete(mut state: SessionMedia, ticket: u64, dispatched: bool, ok: bool, effect_none: bool, routes: Option<bool>) {
+    let kept: Vec<MediaReservation> = []
+    let completed: Option<MediaReservation> = .None
+    for pending in state.pending {
+        if pending.ticket == ticket { completed = .Some(pending.clone()) } else { kept.push(pending.clone()) }
+    }
+    state.pending = kept
+    let done = completed ?? { return }
+    if !dispatched { return }
+    if done.op == "route" && (ok || !effect_none) {
+        media_set(mut state.routes, done.tab.clone(), if ok { routes ?? true } else { true })
+    }
+    if (done.op == "unroute" || done.op == "route-list") && ok {
+        if routes is .Some(active) { media_set(mut state.routes, done.tab.clone(), active) }
+    }
+    if done.op == "video-start" && (ok || !effect_none) { media_set(mut state.videos, done.tab.clone(), true) }
+    if done.op == "video-stop" && ok { media_set(mut state.videos, done.tab.clone(), false) }
+}
+
+pub fn SessionMedia.recording_possible(state: SessionMedia) -> bool {
+    if state.videos.len() > 0 { return true }
+    for pending in state.pending { if pending.op == "video-start" { return true } }
+    false
+}
+
+pub fn engine_death_reply(reply: Reply, recording: bool) -> Reply {
+    let out = reply.clone()
+    out.ok = false; out.code = "engine_unavailable"; out.effect = "unknown"
+    if !out.message.contains("all tabs and login are lost") {
+        if out.message.len() > 0 { out.message.push("; ") }
+        out.message.push("the session engine died; all tabs and login are lost")
+    }
+    if recording && !out.message.contains("video file may be damaged") { out.message.push("; the video file may be damaged or incomplete") }
+    out.next = "Start a new session and sign in again; inspect any recording before using it"
+    out
+}
+
+test "engine death reports lost login and uncertain video with exit three" {
+    let base = Reply { ok: true, code: "", message: "", data: "{\"recording\":true}", effect: "", next: "", joined: false, tabs: -1, report: "" }
+    let failed = engine_death_reply(base, true)
+    assert !failed.ok && failed.effect == "unknown"
+    assert exit_code_for(failed.code) == 3
+    assert failed.message.contains("all tabs and login are lost")
+    assert failed.message.contains("video file may be damaged or incomplete")
+    assert engine_death_reply(failed, true).message == failed.message
+    assert !engine_death_reply(base, false).message.contains("video file")
+    let media = SessionMedia.new()
+    assert !media.recording_possible()
+    assert media.admit(1, "t1", "video-start").is_none()
+    assert media.recording_possible()
+    media.complete(1, true, true, false, .None)
+    assert media.recording_possible()
+    media.close_tab("t1")
+    assert !media.recording_possible()
+}
+
+pub fn SessionMedia.close_tab(mut state: SessionMedia, tab: str) {
+    media_set(mut state.routes, tab.clone(), false)
+    media_set(mut state.videos, tab.clone(), false)
+    let pending: Vec<MediaReservation> = []
+    for row in state.pending { if row.tab != tab { pending.push(row.clone()) } }
+    state.pending = pending
+}
+
+pub fn media_routes_state(data: str) -> Option<bool> {
+    try {
+        let c = std.json.Cursor.new(std.bytes.of_str(data).view_of())
+        match c.get_field("routes")? { .Some(found) => { let rows = found; .Some(rows.next_elem()?.is_some()) }, .None => .None }
+    } catch { std.json.Bad { .. } => .None }
+}
+
+pub fn clean_mock_navigation(documents: Vec<str>, previous: str, current: str, routed: bool) -> Vec<str> {
+    if routed || previous.len() == 0 || current.len() == 0 || previous == current { return documents.clone() }
+    let known: Vec<str> = []
+    for document in documents { if document.len() > 0 { known.push(document.clone()) } }
+    known
+}
+
+test "clean navigation drops uncertainty only for a proven new document" {
+    let history: Vec<str> = ["", "doc-a"]
+    assert !mock_page_seen(clean_mock_navigation(history, "doc-a", "doc-b", false), "doc-b")
+    assert mock_page_seen(clean_mock_navigation(history, "", "doc-b", false), "doc-b")
+    assert mock_page_seen(clean_mock_navigation(history, "doc-a", "doc-a", false), "doc-b")
+    assert mock_page_seen(clean_mock_navigation(history, "doc-a", "doc-b", true), "doc-b")
+}
+
+pub fn mock_page_seen(documents: Vec<str>, current: str) -> bool {
+    if documents.len() == 0 { return false }
+    current.len() == 0 || documents.contains("") || documents.contains(current)
+}
+
+test "page mock provenance lasts for its document and clears on a clean reload" {
+    assert mock_page_seen(["doc-a"], "doc-a")
+    assert !mock_page_seen(["doc-a"], "doc-b")
+    assert !mock_page_seen([], "doc-b")
+    assert mock_page_seen(["doc-a"], "")
+}
+
+pub fn script_mock_seen(previous: bool, op: str, ok: bool, data: str) -> bool {
+    let marked: bool = try { std.json.Cursor.new(std.bytes.of_str(data).view_of()).bool_or("mocked", false)? } catch { std.json.Bad { .. } => false }
+    previous || (op == "route" && ok) || marked
+}
+
+test "mock provenance stays for the whole script or case after unroute" {
+    assert script_mock_seen(false, "route", true, "{}")
+    assert script_mock_seen(true, "unroute", true, "{\"routes\":[]}")
+    assert script_mock_seen(true, "expect", true, "{\"value\":true}")
+    assert !script_mock_seen(false, "route", false, "{}")
+    assert script_mock_seen(false, "eval", true, "{\"mocked\":true}")
+}
+
+test "central media admission excludes opposite pending starts in either order" {
+    let a = SessionMedia.new()
+    assert a.admit(1, "t1", "route").is_none()
+    assert a.admit(2, "t2", "video-start").is_some()
+    a.complete(1, true, true, false, .Some(true))
+    assert a.admit(3, "t2", "video-start").is_some()
+    assert a.admit(4, "t1", "unroute").is_none()
+    a.complete(4, true, true, false, .Some(false))
+    assert a.admit(5, "t2", "video-start").is_none()
+    assert a.admit(6, "t1", "route").is_some()
+    a.complete(5, true, true, false, .None)
+    assert a.admit(7, "t1", "route").is_some()
+    a.close_tab("t2")
+    assert a.admit(8, "t1", "route").is_none()
+}
+
+test "dropped or locally refused media reservations release but unknown effects remain guarded" {
+    let a = SessionMedia.new()
+    assert a.admit(1, "t1", "route").is_none()
+    a.complete(1, false, false, true, .None)
+    assert a.admit(2, "t2", "video-start").is_none()
+    a.complete(2, true, false, true, .None)
+    assert a.admit(3, "t1", "route").is_none()
+    a.complete(3, true, false, false, .None)
+    assert a.admit(4, "t2", "video-start").is_some()
+    assert a.admit(5, "t1", "unroute").is_none()
+    a.complete(5, true, true, false, .Some(false))
+    assert a.admit(6, "t2", "video-start").is_none()
+    assert media_routes_state("{\"routes\":[]}") == .Some(false)
+    assert media_routes_state("{\"routes\":[{}]}") == .Some(true)
+    assert media_routes_state("{}") == .None
+    let closing = SessionMedia.new()
+    assert closing.admit(1, "opening-tab", "route").is_none()
+    closing.close_tab("opening-tab")
+    assert closing.admit(2, "other", "video-start").is_none()
+}

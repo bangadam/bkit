@@ -1,0 +1,198 @@
+namespace bkit
+
+/// The public command contract drives both validation and help.
+pub struct Command {
+    pub name: str,
+    pub min_args: u64,
+    pub max_args: u64,
+    pub flags: str,
+    pub usage: str,
+}
+
+fn command(name: str, min_args: u64, max_args: u64, flags: str, usage: str) -> Command {
+    Command { name: name.clone(), min_args, max_args, flags: flags.clone(), usage: usage.clone() }
+}
+
+pub fn commands() -> Vec<Command> {
+    [
+        command("open", 0, 1, "|width|height|upload-root|lock-origin|persistent|download-dir|root|trust-localhost|hold-dialogs|", "open [URL] [--tab ID] [--width W] [--height H] [--upload-root DIR] [--lock-origin URL] [--persistent] [--download-dir DIR] [--root DIR] [--trust-localhost] [--hold-dialogs]"),
+        command("close", 0, 0, "", "close — close the active tab; keep the session alive"),
+        command("kill", 0, 0, "", "kill — stop the session"),
+        command("status", 0, 0, "", "status — print URL, title and viewport"),
+        command("tabs", 0, 0, "", "tabs — list tabs"),
+        command("tab-new", 0, 1, "|isolated|", "tab-new [URL] [--isolated]"),
+        command("tab-select", 1, 1, "", "tab-select ID"),
+        command("tab-close", 0, 1, "", "tab-close [ID]"),
+        command("list", 0, 0, "", "list — list sessions on disk"),
+        command("goto", 1, 1, "", "goto URL"),
+        command("back", 0, 0, "", "back"),
+        command("go-back", 0, 0, "", "go-back"),
+        command("forward", 0, 0, "", "forward"),
+        command("go-forward", 0, 0, "", "go-forward"),
+        command("reload", 0, 0, "", "reload"),
+        command("resize", 2, 2, "", "resize WIDTH HEIGHT"),
+        command("snapshot", 0, 0, "|raw|interactive|within|all|", "snapshot [--raw] [--interactive] [--within REF|CSS] [--all] — read the page with refs"),
+        command("read", 0, 1, "|raw|", "read [REF|CSS] [--raw] — read full text or an input value; password inputs are refused"),
+        command("find", 0, 1, "|regex|filename|raw|interactive|within|all|", "find [TEXT] [--regex PATTERN] [--filename PATH] [--within REF|CSS] [--interactive] [--all] [--raw]"),
+        command("eval", 1, 1, "|raw|", "eval EXPR [--raw] — quote JavaScript containing spaces"),
+        command("screenshot", 0, 1, "|filename|full-page|", "screenshot [REF|CSS] [--filename PATH] [--full-page] — full-page temporarily resizes the viewport"),
+        command("pdf", 1, 1, "", "pdf FILE"),
+        command("set-color-scheme", 1, 1, "", "set-color-scheme light|dark|system"),
+        command("set-media", 1, 1, "", "set-media screen|print|default"),
+        command("drag", 2, 2, "", "drag SOURCE DESTINATION — untrusted DOM drag events"),
+        command("dialog-accept", 0, 1, "", "dialog-accept [TEXT]"),
+        command("dialog-dismiss", 0, 0, "", "dialog-dismiss"),
+        command("console", 0, 0, "|clear|raw|", "console [--clear] [--raw]"),
+        command("requests", 0, 0, "|clear|raw|", "requests [--clear] [--raw]"),
+        command("request", 1, 1, "|raw|", "request NUMBER — fetch/XHR headers, bodies and flags"),
+        command("response-body", 1, 1, "|raw|", "response-body NUMBER"),
+        command("downloads", 0, 0, "", "downloads — list download number, name, size, status and path"),
+        command("wait", 1, 2, "", "wait CONDITION [VALUE] — selector, text, url, network_idle, download"),
+        command("click", 1, 1, "|dom|", "click REF [--dom]"),
+        command("dblclick", 1, 1, "|dom|", "dblclick REF [--dom]"),
+        command("hover", 1, 1, "|native|", "hover REF [--native] — DOM events by default"),
+        command("right-click", 1, 1, "|native|", "right-click REF [--native]"),
+        command("type", 0, 2, "|env|", "type [REF] TEXT | type [REF] --env NAME"),
+        command("fill", 1, 2, "|submit|env|", "fill REF TEXT [--submit] | fill REF --env NAME"),
+        command("check", 1, 1, "", "check REF"),
+        command("uncheck", 1, 1, "", "uncheck REF"),
+        command("press", 1, 1, "", "press KEY — modifiers joined by +, e.g. Shift+Tab"),
+        command("select", 2, 2, "", "select REF VALUE"),
+        command("upload", 2, 1025, "", "upload REF FILE... — up to 16 MiB per file"),
+        command("state-save", 1, 1, "", "state-save FILE — save cookies and localStorage privately; never overwrite"),
+        command("state-load", 1, 1, "", "state-load FILE — restore cookies and localStorage"),
+        command("scroll", 2, 2, "|native|", "scroll DX DY [--native]"),
+        command("run", 1, 1, "", "run FILE — execute commands until the first failure"),
+        command("test", 1, 4096, "|workers|report|", "test PATH... [--workers N] [--report DIR]"),
+        command("expect", 2, 2, "|not|", "expect text|selector|url VALUE [--not]"),
+        command("video-start", 1, 1, "", "video-start FILE — record MP4 H.264, no audio; refuses active mocks and existing files"),
+        command("video-stop", 0, 0, "", "video-stop — finalize video and report frozen-frame warnings"),
+        command("mark", 1, 1, "", "mark REF|CSS — draw an element box in recorded pixels"),
+        command("pointer", 1, 1, "", "pointer on|off — draw a pointer in recorded pixels"),
+        command("trace-start", 1, 1, "", "trace-start DIR — timeline, per-step screenshots, console and requests"),
+        command("trace-stop", 0, 0, "", "trace-stop — finish the active trace"),
+        command("route", 1, 1, "|body|body-file|status|abort|", "route PATTERN --body TEXT|--body-file FILE [--status N] | route PATTERN --abort — fetch/XHR only, including frames; not documents, images, scripts, CSS, workers, beacon or WebSockets"),
+        command("route-list", 0, 0, "", "route-list — list active fetch/XHR mocks"),
+        command("unroute", 0, 1, "", "unroute [PATTERN] — remove one or all fetch/XHR mocks"),
+        command("help", 0, 1, "", "help [COMMAND]"),
+        command("version", 0, 0, "", "version"),
+    ]
+}
+
+pub fn lookup_command(name: str) -> Option<Command> {
+    let table = commands()
+    for i in 0..table.len() {
+        if table[i].name == name { return .Some(Command { name: table[i].name.clone(), min_args: table[i].min_args, max_args: table[i].max_args, flags: table[i].flags.clone(), usage: table[i].usage.clone() }) }
+    }
+    .None
+}
+
+fn contains_flag(flags: str, flag: str) -> bool {
+    let needle = "|"
+    needle.push(flag)
+    needle.push("|")
+    flags.contains(needle)
+}
+
+pub fn command_flag_allowed(op: str, flag: str) -> bool {
+    if op == "__daemon" { return flag == "state" || flag == "session" }
+    if flag == "session" || flag == "json" { return op != "help" && op != "version" }
+    if flag == "timeout" { return op != "help" && op != "version" && op != "list" && op != "kill" }
+    if flag == "no-report" { return op != "help" && op != "version" && op != "list" && op != "kill" }
+    if flag == "no-wait" { return op == "click" || op == "dblclick" || op == "hover" || op == "right-click" || op == "type" || op == "fill" || op == "press" || op == "select" || op == "upload" || op == "scroll" || op == "check" || op == "uncheck" }
+    if flag == "tab" { return op != "help" && op != "version" && op != "list" && op != "kill" && op != "tabs" && op != "tab-select" && op != "tab-new" && op != "tab-close" }
+    match lookup_command(op) {
+        .Some(c) => contains_flag(c.flags, flag),
+        .None => false,
+    }
+}
+
+pub fn command_help(op: str) -> str {
+    let out = ""
+    if op.len() > 0 {
+        if lookup_command(op) is .Some(c) {
+            out.push("bkit ")
+            out.push(c.usage)
+            out.push("\n")
+        }
+    } else {
+        out.push("bkit — browser automation CLI on Dormer (WebKit / macOS)\n\nUsage: bkit [-s NAME] [--json] [--no-report] [--timeout MS] COMMAND [ARGS...]\n\n")
+        let table = commands()
+        for i in 0..table.len() {
+            out.push("  ")
+            out.push(table[i].usage)
+            out.push("\n")
+        }
+    }
+    out.push("\nSession: -s NAME, --session NAME; then BKIT_SESSION; then project-folder-hash.\n--json prints JSON, including errors. --json and --raw never truncate output.\nText output is limited to 16 KiB; remaining text is saved in the session directory.\n--timeout MS defaults to 15000 (0 = unlimited).\n--tab NAME targets one tab. Command flags are listed above; unused flags are errors.\nUse -- to end options: fill '#input' -- '--help'. Everything after -- is positional.\n--no-report skips the page change report; --no-wait sends one attempt.\nfill REF --env NAME and type [REF] --env NAME read text from the environment.\n-h, --help shows help; --version prints the version.\n")
+    out
+}
+
+fn edit_distance(a: str, b: str) -> u64 {
+    let prev: Vec<u64> = []
+    for j in 0..(b.len() + 1) { prev.push(j) }
+    for i in 0..a.len() {
+        let row: Vec<u64> = [i + 1]
+        for j in 0..b.len() {
+            let cost: u64 = if a.byte(i) == b.byte(j) { 0 } else { 1 }
+            let best = prev[j] + cost
+            if prev[j + 1] + 1 < best { best = prev[j + 1] + 1 }
+            if row[j] + 1 < best { best = row[j] + 1 }
+            row.push(best)
+        }
+        prev = row
+    }
+    prev[b.len()]
+}
+
+pub fn command_suggestion(op: str) -> str {
+    if op == "tab-list" { return "tabs" }
+    if op == "mousewheel" { return "scroll" }
+    if op == "navigate" { return "goto" }
+    if op == "keypress" { return "press" }
+    if op == "session-list" { return "list" }
+    let best = ""
+    let distance: u64 = 3
+    let table = commands()
+    for i in 0..table.len() {
+        let d = edit_distance(op, table[i].name)
+        if d < distance {
+            distance = d
+            best = table[i].name.clone()
+        }
+    }
+    best
+}
+
+pub fn unknown_command_message(op: str) -> str {
+    let msg = "unknown command `"
+    msg.push(op.clone())
+    msg.push("`")
+    let suggestion = command_suggestion(op)
+    if suggestion.len() > 0 {
+        msg.push("; did you mean `bkit ")
+        msg.push(suggestion)
+        msg.push("`?")
+    }
+    msg.push("; run `bkit --help` to see available commands")
+    msg
+}
+
+test "command contract rejects ignored flags and suggests without aliasing" {
+    assert command_flag_allowed("open", "persistent")
+    assert command_flag_allowed("open", "download-dir")
+    assert command_flag_allowed("tab-new", "isolated")
+    assert !command_flag_allowed("open", "isolated")
+    assert !command_flag_allowed("tab-new", "persistent")
+    assert lookup_command("downloads").is_some()
+    assert !command_flag_allowed("snapshot", "submit")
+    assert !command_flag_allowed("snapshot", "clear")
+    assert !command_flag_allowed("status", "width")
+    assert command_flag_allowed("open", "width")
+    assert command_flag_allowed("hover", "native")
+    assert command_suggestion("tab-list") == "tabs"
+    assert command_suggestion("mousewheel") == "scroll"
+    assert command_suggestion("snaphot") == "snapshot"
+    assert lookup_command("tab-list").is_none()
+    assert command_help("snapshot").contains("snapshot [--raw]")
+}

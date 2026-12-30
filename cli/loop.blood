@@ -1,0 +1,423 @@
+namespace bkit
+
+struct QueuedCommand {
+    fd: i32,
+    request: core.Request,
+    arrived: u64,
+    tabs: Vec<str>,
+    ticket: u64,
+}
+struct WorkerDone { fd: i32, line: str, tab: str, closed: bool, opened: bool, ok: bool, popups: Vec<str>, url: str, dead: bool, ticket: u64, dispatched: bool }
+struct WorkerLane {
+    tab: str,
+    input: std.sync.Shared<std.sync.Channel<QueuedCommand>>,
+    seed: Option<Session>,
+    phase: core.TabPhase,
+}
+
+fn worker_session(s: Session, tab: str) -> Session {
+    Session {
+        name: s.name.clone(), root: s.root.clone(), last_url: s.last_url.clone(), opened: s.opened,
+        engine: s.engine.share(), store: s.store.share(), fill_supported: s.fill_supported,
+        evaluate_locator: s.evaluate_locator, identity_guard: s.identity_guard, schema: s.schema.clone(), tab: tab.clone(), tabs: s.tabs.clone(), refs: s.refs.clone(),
+        report_seen: s.report_seen.clone(), secrets: s.secrets.share(), engine_dead: false,
+        last_active_ns: s.last_active_ns, storage_mode: s.storage_mode.share(), evidence: s.evidence.share(),
+    }
+}
+fn release_worker(move s: Session) needs { std.sys.Process } {
+    std.sync.Shared.release_mutex(move s.store)
+    std.sync.Shared.release_mutex(move s.secrets)
+    std.sync.Shared.release_mutex(move s.storage_mode)
+    std.sync.Shared.release_mutex(move s.evidence)
+    core.Engine.stop(move s.engine)
+}
+fn queue_close(move queue: std.sync.Shared<std.sync.Channel<QueuedCommand>>) needs { std.sys.Net } {
+    std.sync.Shared.release_with(move queue) { move input =>
+        std.sync.Channel.close_drain(move input) { move command => std.sys.Net.close_quiet(std.os.from_raw(command.fd)) }
+    }
+}
+fn close_lane(move lane: WorkerLane) needs { std.sys.Net, std.sys.Process } {
+    queue_close(move lane.input)
+    if move lane.seed is .Some(session) { release_worker(move session) }
+}
+fn lane_index(lanes: std.sync.Shared<std.sync.Mutex<Vec<WorkerLane>>>, tab: str) -> Option<u64> {
+    std.sync.Shared.with_mutex(lanes) { mut rows =>
+        let found: Option<u64> = .None
+        for i in 0..rows.len() { if rows[i].tab == tab { found = .Some(i); break } }
+        found
+    }
+}
+fn lane_add(lanes: std.sync.Shared<std.sync.Mutex<Vec<WorkerLane>>>, s: Session, tab: str) -> u64 {
+    std.sync.Shared.with_mutex(lanes) { mut rows =>
+        let index = rows.len()
+        rows.push_linear(WorkerLane { tab: tab.clone(), input: std.sync.Shared.new(std.sync.Channel.new<QueuedCommand>(0)), seed: .Some(worker_session(s, tab.clone())), phase: .Ready })
+        index
+    }
+}
+fn lane_phase(lanes: std.sync.Shared<std.sync.Mutex<Vec<WorkerLane>>>, tab: str) -> core.TabPhase {
+    std.sync.Shared.with_mutex(lanes) { mut rows =>
+        let phase = core.TabPhase.Missing
+        for row in rows { if row.tab == tab { phase = row.phase; break } }
+        phase
+    }
+}
+fn lane_set_phase(lanes: std.sync.Shared<std.sync.Mutex<Vec<WorkerLane>>>, tab: str, phase: core.TabPhase) {
+    std.sync.Shared.with_mutex(lanes) { mut rows => for i in 0..rows.len() { if rows[i].tab == tab { rows[i].phase = phase; break } } }
+}
+fn reserved_tabs(lanes: std.sync.Shared<std.sync.Mutex<Vec<WorkerLane>>>, live: Vec<str>) -> Vec<str> {
+    std.sync.Shared.with_mutex(lanes) { mut rows =>
+        let names = live.clone()
+        for row in rows { if row.tab.len() > 0 && !names.contains(row.tab.clone()) { names.push(row.tab.clone()) } }
+        names
+    }
+}
+fn queue_tab_failure(tab: str) -> core.Reply {
+    let code = if tab.len() == 0 { "no_tab".clone() } else { "unknown_tab".clone() }
+    let message = if tab.len() == 0 { "no active tab; run `bkit open` or `bkit tab-new`".clone() } else {
+        let out = "tab `"
+        out.push(tab)
+        out.push("` is not open; no action was sent; run `bkit tabs`")
+        out
+    }
+    core.Reply { ok: false, code, message, data: "{}", effect: "none", next: "", joined: false, tabs: -1, report: "" }
+}
+
+test "queue admission distinguishes missing active tab from an unknown named tab" {
+    let none = queue_tab_failure("")
+    assert none.code == "no_tab"
+    assert none.message.contains("no active tab")
+    let missing = queue_tab_failure("nope")
+    assert missing.code == "unknown_tab"
+    assert missing.message.contains("nope")
+    assert missing.effect == "none"
+}
+
+fn reject_queued(fd: i32, tab: str) needs { std.sys.Net } {
+    write_line_raw(fd, core.reply_line(queue_tab_failure(tab)))
+    std.sys.Net.close_quiet(std.os.from_raw(fd))
+}
+fn lane_retire(lanes: std.sync.Shared<std.sync.Mutex<Vec<WorkerLane>>>, tab: str) {
+    std.sync.Shared.with_mutex(lanes) { mut rows =>
+        for i in 0..rows.len() {
+            if rows[i].tab == tab { lane_stop(rows[i].input); rows[i].tab = "" }
+        }
+    }
+}
+fn lane_take(lanes: std.sync.Shared<std.sync.Mutex<Vec<WorkerLane>>>, index: u64) -> (std.sync.Shared<std.sync.Channel<QueuedCommand>>, Option<Session>) {
+    std.sync.Shared.with_mutex(lanes) { mut rows =>
+        let queue = rows[index].input.share()
+        let seed = std.mem.replace(mut rows[index].seed, .None)
+        (queue, seed)
+    }
+}
+fn lanes_send(lanes: std.sync.Shared<std.sync.Mutex<Vec<WorkerLane>>>, index: u64, work: QueuedCommand) {
+    std.sync.Shared.with_mutex(lanes) { mut rows => lane_send(rows[index].input, work.clone()) }
+}
+fn lanes_stop(lanes: std.sync.Shared<std.sync.Mutex<Vec<WorkerLane>>>) {
+    std.sync.Shared.with_mutex(lanes) { mut rows => for row in rows { lane_stop(row.input) } }
+}
+
+fn worker_skipped(done: std.sync.Channel<WorkerDone>, wake: std.sys.Waker, command: QueuedCommand, line: str) {
+    let _ = done.send(WorkerDone { fd: command.fd, line: line.clone(), tab: command.request.tab.clone(), closed: false, opened: command.request.op == "open", ok: false, popups: [], url: "", dead: false, ticket: command.ticket, dispatched: false })
+    wake.wake()
+}
+
+fn tab_worker(move s: Session, move input: std.sync.Shared<std.sync.Channel<QueuedCommand>>, done: std.sync.Channel<WorkerDone>, wake: std.sys.Waker) needs { std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Poll, std.sys.Net } {
+    defer release_worker(move s)
+    defer queue_close(move input)
+    let tab_closed = false
+    loop {
+        let next: Option<QueuedCommand> = input.with { queue =>
+            let result: Option<QueuedCommand> = try { .Some(queue.recv()?) } catch { std.sync.ChannelClosed { .. } => .None }
+            result
+        }
+        let command = next ?? { return }
+        let fd = command.fd
+        if tab_closed { worker_skipped(done, wake, command, core.reply_line(queue_tab_failure(command.request.tab.clone()))); continue }
+        if !core.client_alive(fd) || s.engine.stopping() {
+            if command.request.op == "open" {
+                let line = core.err_line("timeout", "Client left before opening the reserved tab; no page was loaded")
+                let _ = done.send(WorkerDone { fd, line, tab: command.request.tab.clone(), closed: false, opened: true, ok: false, popups: [], url: "", dead: false, ticket: command.ticket, dispatched: false })
+                tab_closed = true
+                wake.wake()
+            } else { worker_skipped(done, wake, command, core.err_line("timeout", "Client left before dispatch; no action was sent")) }
+            continue
+        }
+        let req = command.request.clone()
+        let elapsed = core.elapsed_ms(command.arrived, std.sys.Clock.now())
+        if req.timeout_ms > 0 {
+            req.timeout_ms = core.remaining_ms(req.timeout_ms, elapsed)
+            if req.timeout_ms < core.MIN_BUDGET_MS {
+                worker_skipped(done, wake, command, core.err_line("timeout", "Command budget expired in the tab queue; no action was sent"))
+                continue
+            }
+        }
+        s.engine.client = fd
+        s.tabs = command.tabs.clone()
+        if req.op == "open" {
+            let previous: Vec<str> = []
+            for tab in s.tabs { if tab != req.tab { previous.push(tab.clone()) } }
+            s.tabs = previous
+        }
+        let handled = handle_request(mut s, core.encode_request(req.clone()))
+        let closed = req.op == "close" || req.op == "tab-close"
+        let opened = req.op == "open"
+        let reply = core.parse_reply(handled.line.clone())
+        let local_refusal = !reply.ok && reply.effect == "none" && (reply.code == "usage" || reply.code == "unsupported_backend")
+        if !local_refusal && !s.engine.stopping() { drain_tab_events(mut s, [req.tab.clone()]) }
+        if (closed && reply.ok) || (opened && !reply.ok) { tab_closed = true }
+        if opened && !reply.ok && !local_refusal {
+            // Cleanup does not belong to the departed client and cannot be dropped with it.
+            s.engine.client = -1
+            let cleanup: Vec<(str, str)> = []
+            put_str(mut cleanup, "tabId", req.tab.clone())
+            let _ = core.Engine.call(mut s.engine, "preview_close", obj(cleanup), 1000)
+        }
+        if req.no_report && !local_refusal && !reply.ok && reply.report.len() == 0 {
+            let failure = "failed: "
+            failure.push(core.quote_text(reply.message.clone()))
+            reply.report = core.report_json([failure, "changes: unknown"], s.last_url.clone(), .None, 0)
+        }
+        if (!req.no_report || !reply.ok) && reply.report.len() > 0 {
+            let lines = std.sync.Shared.with_mutex(s.store) { mut store => let lines = store.lines.clone(); store.lines.clear(); lines }
+            for line in lines { reply.report = core.report_with_target(reply.report.clone(), line.clone()) }
+            // Attachment popups may produce no popup event on the pinned engine.
+            let popup_downloads = std.sync.Shared.with_mutex(s.store) { mut store => store.popup_downloads }
+            if reply.ok && !popup_downloads && !reply.report.contains("popup downloads are not saved by this engine") {
+                reply.report = core.report_with_target(reply.report.clone(), "popup downloads are not saved by this engine")
+            }
+            handled.line = core.reply_line(reply)
+        }
+        let line = redact_session_reply(s, handled.line.clone())
+        s.engine.client = -1
+        let popups: Vec<str> = []
+        for tab in s.tabs { if !command.tabs.contains(tab.clone()) { popups.push(tab.clone()) } }
+        let _ = done.send(WorkerDone { fd, line, tab: req.tab.clone(), closed: closed && reply.ok, opened, ok: reply.ok, popups, url: s.last_url.clone(), dead: s.engine_dead || s.engine.dead(), ticket: command.ticket, dispatched: true })
+        wake.wake()
+    }
+}
+
+fn lane_send(input: view std.sync.Shared<std.sync.Channel<QueuedCommand>>, command: QueuedCommand) {
+    input.with { queue => let _ = queue.send(command.clone()) }
+}
+
+fn lane_stop(input: view std.sync.Shared<std.sync.Channel<QueuedCommand>>) { input.with { queue => queue.close() } }
+fn join_tasks(move tasks: Vec<std.tasks.Task<(), std.tasks.NoError>>) needs { std.tasks.Tasks } {
+    Vec.drain_with(move tasks) { move task => std.tasks.Task.join_ok(move task) }
+}
+
+fn session_command(op: str) -> bool {
+    op == "tabs" || op == "downloads" || op == "runner-reset"
+}
+
+fn serve_threaded(move s: Session, raw: i32, idle_ns: u64, mut poll: std.sys.Poller) -> (i32, str) needs { std.tasks.Tasks, std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Poll, std.sys.Net, std.sys.Unix } {
+    let registered = try { std.sys.Poll.register(mut poll, raw, std.sys.Token { raw: 1 }, std.sys.Interest.of(.Readable))?; true } catch { std.sys.IoError { .. } => false }
+    let waking: Option<std.sys.Waker> = if registered { try { .Some(poll.waker(std.sys.Token { raw: 2 })?) } catch { std.sys.IoError { .. } => .None } } else { .None }
+    let wake = waking ?? {
+        std.sys.Poll.close(mut poll) ?? ()
+        std.sys.Net.close_quiet(std.os.from_raw(raw))
+        core.Engine.stop(move s.engine)
+        std.sync.Shared.release_mutex(move s.store)
+        std.sync.Shared.release_mutex(move s.secrets)
+        std.sync.Shared.release_mutex(move s.storage_mode)
+        std.sync.Shared.release_mutex(move s.evidence)
+        return (-1, "Unable to initialize daemon poller".clone())
+    }
+    let kill_fd: i32 = -1
+    let cleanup = ""
+    let done = std.sync.Channel.new<WorkerDone>(0)
+    let lanes = std.sync.Shared.new_mutex(Vec.new_linear<WorkerLane>())
+    let controller = s.engine.share()
+    let media = core.SessionMedia.new()
+    let ticket: u64 = 0
+    scope(max_concurrency = 128) {
+        let reader = fork {
+            let reader_handle = controller.share()
+            core.Engine.read(reader_handle)
+            core.Engine.stop(move reader_handle)
+        }
+        let tasks = Vec.new_linear<std.tasks.Task<(), std.tasks.NoError>>()
+        loop {
+            let stop_after_reply = false
+            loop {
+                match done.try_recv() {
+                    .Ok(completed) => {
+                        let recording_possible = media.recording_possible()
+                        let media_reply = core.parse_reply(completed.line.clone())
+                        media.complete(completed.ticket, completed.dispatched, media_reply.ok, media_reply.effect == "none", core.media_routes_state(media_reply.data.clone()))
+                        if completed.closed || (completed.opened && !completed.ok) { media.close_tab(completed.tab.clone()) }
+                        let joined = s.opened
+                        if completed.closed || (completed.opened && !completed.ok) {
+                            close_tab(mut s, completed.tab.clone())
+                            lane_retire(lanes, completed.tab.clone())
+                        } else if completed.opened && completed.ok {
+                            if !s.tabs.contains(completed.tab.clone()) { s.tabs.push(completed.tab.clone()) }
+                            s.tab = completed.tab.clone()
+                            s.opened = true
+                            lane_set_phase(lanes, completed.tab.clone(), .Ready)
+                        }
+                        for popup in completed.popups { if !s.tabs.contains(popup.clone()) { s.tabs.push(popup.clone()) } }
+                        if completed.url.len() > 0 { s.last_url = completed.url.clone() }
+                        if completed.dead { s.engine_dead = true }
+                        let parsed_reply = core.parse_reply(completed.line.clone())
+                        let reply = if completed.dead || controller.dead() || parsed_reply.code == "engine_unavailable" || parsed_reply.code == "process_terminated" { core.engine_death_reply(parsed_reply, recording_possible) } else { parsed_reply }
+                        if completed.opened || completed.closed { reply.tabs = s.tabs.len().to_i64() }
+                        if completed.opened && completed.ok { reply.joined = joined }
+                        let refused_first_open = completed.opened && !s.opened && !reply.ok && reply.effect == "none" && (reply.code == "usage" || reply.code == "unsupported_backend") && s.tabs.len() == 0
+                        if refused_first_open {
+                            // A refused first open leaves no session behind: unlink the socket before the client sees the reply.
+                            let sock = core.socket_path(s.root.clone(), s.name.clone())
+                            try { std.sys.Fs.remove(sock)? } catch { std.sys.IoError { .. } => () }
+                            stop_after_reply = true
+                        }
+                        write_line_raw(completed.fd, core.reply_line(reply))
+                        std.sys.Net.close_quiet(std.os.from_raw(completed.fd))
+                    },
+                    .Err(_) => break,
+                }
+            }
+            if stop_after_reply { break }
+            if s.engine_dead || s.engine.dead() { s.engine_dead = true; break }
+            let now = std.sys.Clock.now()
+            if core.idle_expired(s.last_active_ns, now, idle_ns) { break }
+            let ready = Vec.with_capacity(std.sys.POLL_BATCH)
+            let wait = idle_ns - (if now > s.last_active_ns { now - s.last_active_ns } else { 0 })
+            let n = try { std.sys.Poll.wait(mut poll, mut ready, .Some(wait))? } catch { std.sys.IoError { .. } => 0 }
+            if n == 0 { continue }
+            let accept_ready = false
+            for event in ready { if event.token.raw == 1 { accept_ready = true } }
+            if !accept_ready { continue }
+            let listener = std.os.from_raw(raw)
+            let accepted: Option<std.os.Fd> = try { .Some(std.sys.Unix.accept(listener)?) } catch { std.sys.IoError { .. } => .None }
+            let _ = std.os.into_raw(move listener)
+            let peer = accepted ?? { continue }
+            let fd = std.os.into_raw(move peer)
+            let line = read_line_raw(fd, CLIENT_READ_TIMEOUT_NS)
+            s.last_active_ns = std.sys.Clock.now()
+            if peek_wire_version(line.clone()) is .Some(version) {
+                if version != core.WIRE_VERSION {
+                    let handled = handle_request(mut s, line)
+                    write_line_raw(fd, handled.line)
+                    std.sys.Net.close_quiet(std.os.from_raw(fd))
+                    continue
+                }
+            }
+            let decoded: Option<core.Request> = try { .Some(core.decode_request(std.bytes.of_str(line.clone()).view_of())?) } catch { std.json.Bad { .. } => .None }
+            let req = decoded ?? {
+                write_line_raw(fd, core.err_line("usage", "Malformed request line")); std.sys.Net.close_quiet(std.os.from_raw(fd)); continue
+            }
+            if req.v != core.WIRE_VERSION || req.session != s.name {
+                let handled = handle_request(mut s, line)
+                write_line_raw(fd, handled.line); std.sys.Net.close_quiet(std.os.from_raw(fd)); continue
+            }
+            if req.op == "kill" {
+                if req.timeout_ms > 0 { write_line_raw(fd, core.err_line("usage", "kill does not accept --timeout")); std.sys.Net.close_quiet(std.os.from_raw(fd)); continue }
+                controller.cancel_clients()
+                kill_fd = fd
+                break
+            }
+            if session_command(req.op.clone()) {
+                let handled = handle_request(mut s, line)
+                if req.op == "runner-reset" && core.parse_reply(handled.line.clone()).ok { media = core.SessionMedia.new() }
+                write_line_raw(fd, redact_session_reply(s, handled.line.clone()))
+                std.sys.Net.close_quiet(std.os.from_raw(fd))
+                continue
+            }
+            let is_open = req.op == "open" || req.op == "tab-new"
+            if is_open {
+                let reserved = reserved_tabs(lanes, s.tabs.clone())
+                let target = if req.op == "tab-new" { next_tab_new_name(reserved) } else if req.tab.len() > 0 { req.tab.clone() } else { next_tab_name(reserved) }
+                if reserved.contains(target.clone()) || (req.op == "tab-new" && req.tab.len() > 0) {
+                    let message = "tab `"
+                    message.push(target.clone())
+                    message.push("` already exists or is an invalid tab-new target")
+                    write_line_raw(fd, core.err_line("usage", message))
+                    std.sys.Net.close_quiet(std.os.from_raw(fd)); continue
+                }
+                req.op = "open"
+                req.tab = target
+            } else if req.op == "tab-select" {
+                let phase = lane_phase(lanes, req.arg.clone())
+                if phase is .Opening || phase is .Closing {
+                    write_line_raw(fd, core.err_line("operation_failed", "Tab is still opening or closing; active tab was not changed"))
+                    std.sys.Net.close_quiet(std.os.from_raw(fd)); continue
+                }
+                if !s.tabs.contains(req.arg.clone()) { reject_queued(fd, req.arg.clone()); continue }
+                s.tab = req.arg.clone()
+                req.tab = req.arg.clone()
+                req.arg = ""
+                req.op = "status"
+            } else {
+                req.tab = core.queue_target(req.tab.clone(), s.tab.clone())
+                if req.op == "tab-close" && req.arg.len() > 0 { req.tab = req.arg.clone(); req.arg = "" }
+                let phase = lane_phase(lanes, req.tab.clone())
+                if phase is .Closing { reject_queued(fd, req.tab.clone()); continue }
+                if !s.tabs.contains(req.tab.clone()) && !(phase is .Opening) { reject_queued(fd, req.tab.clone()); continue }
+            }
+            ticket += 1
+            if media.admit(ticket, req.tab.clone(), req.op.clone()) is .Some(refusal) {
+                write_line_raw(fd, core.reply_line(failure_reply(refusal.code, refusal.message, "none", "")))
+                std.sys.Net.close_quiet(std.os.from_raw(fd))
+                continue
+            }
+            let known = lane_index(lanes, req.tab.clone())
+            let index = match known {
+                .Some(index) => index,
+                .None => {
+                    let index = lane_add(lanes, s, req.tab.clone())
+                    let task = fork {
+                        let (queue, seed) = lane_take(lanes, index)
+                        if move seed is .Some(worker) { tab_worker(move worker, move queue, done, wake) } else { queue_close(move queue) }
+                    }
+                    tasks.push_linear(move task)
+                    index
+                },
+            }
+            if is_open { lane_set_phase(lanes, req.tab.clone(), .Opening) }
+            if req.op == "close" || req.op == "tab-close" { lane_set_phase(lanes, req.tab.clone(), .Closing) }
+            let admitted_tabs = s.tabs.clone()
+            if !admitted_tabs.contains(req.tab.clone()) { admitted_tabs.push(req.tab.clone()) }
+            let work = QueuedCommand { fd, request: req.clone(), arrived: std.sys.Clock.now(), tabs: admitted_tabs, ticket }
+            lanes_send(lanes, index, work)
+        }
+        controller.cancel_clients()
+        lanes_stop(lanes)
+        join_tasks(move tasks)
+        if s.engine_dead || controller.dead() { s.engine_dead = true }
+        let recording_possible = media.recording_possible()
+        loop {
+            match done.try_recv() {
+                .Ok(completed) => {
+                    let stopped = failure_reply("engine_unavailable", "Session stopped before the command reply; inspect state before repeating", "unknown", "")
+                    let reply = if s.engine_dead { core.engine_death_reply(stopped, recording_possible) } else { stopped }
+                    write_line_raw(completed.fd, core.reply_line(reply))
+                    std.sys.Net.close_quiet(std.os.from_raw(completed.fd))
+                },
+                .Err(_) => break,
+            }
+        }
+        if s.engine_dead || controller.dead() { s.engine_dead = true }
+        if s.engine_dead {
+            let path = core.session_dir(s.root.clone(), s.name.clone())
+            path.push("/last-exit")
+            let note = "Engine exited at Unix time "
+            note.push_i64(std.sys.Clock.wall().ns / 1_000_000_000)
+            note.push(" UTC: engine process exited; last URL: ")
+            note.push(if s.last_url.len() > 0 { s.last_url.clone() } else { "unavailable".clone() })
+            note.push(". ")
+            note.push(core.engine_death_reply(failure_reply("engine_unavailable", "", "unknown", ""), recording_possible).message)
+            try { std.sys.write_text(path, note)? } catch { std.sys.IoError { .. } => () }
+        }
+        cleanup = Session.stop(move s)
+        controller.finish_reader()
+        std.tasks.Task.join_ok(move reader)
+    }
+    std.sync.Shared.release_mutex_with(move lanes) { move rows => Vec.drain_with(move rows) { move lane => close_lane(move lane) } }
+    std.sync.Channel.release(move done)
+    std.sys.Waker.release(move wake)
+    core.Engine.stop(move controller)
+    std.sys.Poll.close(mut poll) ?? ()
+    std.sys.Net.close_quiet(std.os.from_raw(raw))
+    if cleanup.len() > 0 { let message = "Session stopped; cleanup incomplete: "; message.push(cleanup); cleanup = message }
+    (kill_fd, cleanup)
+}

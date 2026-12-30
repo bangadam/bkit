@@ -1,0 +1,419 @@
+namespace bkit
+
+/// What one CLI → daemon socket round trip produced.
+pub enum Exchange {
+    /// A complete reply line.
+    Reply { line: str }
+    /// No socket to connect to (session daemon absent or socket stale).
+    ConnectFailed
+    /// The sandbox or OS denied access to the Unix socket.
+    Denied
+    /// A socket connection failed for a reason other than absence or refusal.
+    ConnectError
+    /// Connected, but the connection broke before a reply line arrived.
+    IoFailed
+    /// The client deadline passed before the daemon answered.
+    Timeout
+}
+
+/// Only missing paths and refused connections establish that no daemon is listening.
+pub fn classify_connect_error(kind: std.sys.IoKind) -> Exchange {
+    match kind {
+        .NotFound => .ConnectFailed,
+        .Denied => .Denied,
+        .Other { code } => if code == 1 || code == 13 { .Denied } else if code == 61 || code == 111 { .ConnectFailed } else { .ConnectError },
+        _ => .ConnectError,
+    }
+}
+
+/// Reads the last engine-death note retained across daemon shutdown.
+pub fn last_exit_note(root: str, session: str) -> str needs { std.sys.Fs } {
+    let path = core.session_dir(root, session)
+    path.push("/last-exit")
+    read_log(path)
+}
+
+/// Sends one request line over the session socket and waits for the reply line.
+///
+/// `deadline_ns` is an absolute monotonic deadline; `0` waits without a limit.
+pub fn exchange(sock: str, request_line: str, deadline_ns: u64) -> Exchange needs { std.sys.Net, std.sys.Unix, std.sys.Poll, std.sys.Clock } {
+    let connect_error: Exchange = .ConnectError
+    let connected: Option<std.os.Fd> = try {
+        .Some(std.sys.Unix.connect(sock.clone())?)
+    } catch {
+        std.sys.IoError { kind, .. } => {
+            connect_error = classify_connect_error(kind)
+            .None
+        },
+    }
+    let fd = connected ?? {
+        return connect_error
+    }
+    let raw = std.os.into_raw(move fd)
+    let f = std.os.from_raw(raw)
+    let sent: bool = try {
+        std.sys.Net.send(f, std.bytes.of_str(request_line).view_of())?
+        true
+    } catch {
+        std.sys.IoError { .. } => false,
+    }
+    let _ = std.os.into_raw(move f)
+    if !sent {
+        std.sys.Net.close_quiet(std.os.from_raw(raw))
+        return .IoFailed
+    }
+    let opened: Option<std.sys.Poller> = try {
+        .Some(std.sys.Poll.open()?)
+    } catch {
+        std.sys.IoError { .. } => .None,
+    }
+    let poller = opened ?? {
+        std.sys.Net.close_quiet(std.os.from_raw(raw))
+        return .IoFailed
+    }
+    let registered: bool = try {
+        std.sys.Poll.register(mut poller, raw, std.sys.Token { raw: 1 }, std.sys.Interest.of(.Readable))?
+        true
+    } catch {
+        std.sys.IoError { .. } => false,
+    }
+    if !registered {
+        std.sys.Poll.close(mut poller) ?? ()
+        std.sys.Net.close_quiet(std.os.from_raw(raw))
+        return .IoFailed
+    }
+    let buf = std.bytes.Bytes.with_capacity(4096)
+    let chunk = std.bytes.Bytes.with_capacity(8192)
+    let result: Exchange = .IoFailed
+    loop {
+        let wait_arg: Option<u64> = if deadline_ns > 0 {
+            let now = std.sys.Clock.now()
+            if now >= deadline_ns {
+                result = .Timeout
+                break
+            }
+            .Some(deadline_ns - now)
+        } else {
+            .None
+        }
+        let ready = Vec.with_capacity(std.sys.POLL_BATCH)
+        let woke: u64 = try {
+            std.sys.Poll.wait(mut poller, mut ready, wait_arg)?
+        } catch {
+            std.sys.IoError { .. } => 0,
+        }
+        if woke == 0 {
+            continue
+        }
+        chunk.clear()
+        let fh = std.os.from_raw(raw)
+        let got: u64 = try {
+            std.sys.Net.recv_upto(fh, mut chunk, 8192)?
+        } catch {
+            std.sys.IoError { .. } => 0,
+        }
+        let _ = std.os.into_raw(move fh)
+        if got > 0 {
+            buf.push_bytes(chunk.view_of())
+        }
+        let nl = std.bytes.find_byte(buf, 0, buf.len(), '\n')
+        if nl < buf.len() {
+            let span = std.bytes.Span { off: 0, len: nl.to_u32() }
+            let line: str = try {
+                std.bytes.to_str(buf.view_span(span))?.trim().clone()
+            } catch {
+                std.Malformed { .. } => "".clone(),
+            }
+            result = .Reply { line: line }
+            break
+        }
+        if got == 0 {
+            // Peer closed before sending a full line.
+            result = .IoFailed
+            break
+        }
+    }
+    std.sys.Poll.deregister(mut poller, raw) ?? ()
+    std.sys.Poll.close(mut poller) ?? ()
+    std.sys.Net.close_quiet(std.os.from_raw(raw))
+    result
+}
+
+/// Releases a child whose detach failed.
+fn abort_detached(move failure: std.sys.IoDetachError) needs { std.sys.Process } {
+    std.sys.IoChild.abort(move failure.child)
+}
+
+/// Outcome of trying to start the session daemon.
+pub struct StartOutcome {
+    pub ok: bool,
+    pub code: str,
+    pub message: str,
+}
+
+fn state_root_error(root: str) -> StartOutcome {
+    let message = "Cannot write session state under `"
+    message.push(root.clone())
+    message.push("`; set BKIT_STATE to a writable directory")
+    StartOutcome { ok: false, code: "connect_failed", message }
+}
+
+fn read_log(path: str) -> str needs { std.sys.Fs } {
+    try {
+        std.sys.Fs.read_text(path)?
+    } catch {
+        std.sys.IoError { .. } => "",
+        std.Malformed { .. } => "",
+    }
+}
+
+/// First daemon failure line (`bkit: <code>: <message>`) in `added`, if any.
+pub fn parse_daemon_log_error(added: str) -> Option<(str, str)> {
+    for line in added.lines() {
+        let t = line.trim()
+        if t.starts_with("bkit: ") {
+            let rest = t[6..].clone()
+            let sep: u64 = rest.find(": ") ?? rest.len()
+            if sep < rest.len() {
+                let code = rest[0..sep].clone()
+                let message = rest[sep + 2..].clone()
+                return .Some((code, message))
+            }
+            return .Some(("internal".clone(), rest.clone()))
+        }
+    }
+    .None
+}
+
+/// Spawns the daemon for session `name` detached and waits (≤5 s) until its socket accepts.
+///
+/// A daemon that refuses to start (probe failure, missing `dormer`) logs a failure line to
+/// `daemon.log`; this returns that code/message so the caller can report it and exit 3.
+pub fn ensure_daemon(root: str, name: str) -> StartOutcome needs { std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Net, std.sys.Unix } {
+    let parent = root.clone()
+    parent.push("/sessions")
+    let made_parent: bool = try {
+        std.sys.Fs.make_dir_all(parent)?
+        true
+    } catch {
+        std.sys.IoError { .. } => false,
+    }
+    if !made_parent {
+        return state_root_error(root)
+    }
+    let dir = core.session_dir(root, name)
+    // 0700 for a fresh session directory; an existing one keeps its mode.
+    try {
+        std.sys.Fs.create_dir_mode(dir.clone(), 448)?
+    } catch {
+        std.sys.IoError { .. } => (),
+    }
+    let sock = core.socket_path(root, name)
+    let log = core.log_path(root, name)
+    let writable: bool = try {
+        let fd = std.sys.Fs.open_mode_os(std.path.OsPath.from_str(log.clone()), std.sys.OpenHow.ReadWriteCreate, 384)?
+        std.sys.Fs.close_quiet(move fd)
+        true
+    } catch { std.sys.IoError { .. } => false }
+    if !writable { return state_root_error(root) }
+    let prev_len = read_log(log.clone()).len()
+    let exe_opt: Option<str> = try {
+        .Some(std.sys.Process.self_path()?)
+    } catch {
+        std.sys.IoError { .. } => .None,
+    }
+    let exe = exe_opt ?? {
+        return StartOutcome { ok: false, code: "internal", message: "cannot locate the bkit executable to start the daemon" }
+    }
+    let cmd = std.sys.command(exe)
+    std.sys.arg(mut cmd, "__daemon")
+    std.sys.arg(mut cmd, "--session")
+    std.sys.arg(mut cmd, name.clone())
+    std.sys.arg(mut cmd, "--state")
+    std.sys.arg(mut cmd, root.clone())
+    let spawned: Option<std.sys.IoChild> = try {
+        .Some(std.sys.spawn_io(cmd, std.sys.SpawnOptions {
+            stdin: std.sys.StdinMode.Null,
+            stdout: std.sys.Stream.File { path: log.clone(), append: true },
+            stderr: std.sys.Stream.File { path: log.clone(), append: true },
+            own_group: true,
+            reset_sigpipe: true,
+            detached: true,
+        })?)
+    } catch {
+        std.sys.IoError { .. } => .None,
+    }
+    let child = spawned ?? {
+        return StartOutcome { ok: false, code: "internal", message: "cannot spawn the session daemon" }
+    }
+    let detached = std.sys.IoChild.detach(move child)
+    match detached {
+        .Err(failure) => {
+            abort_detached(move failure)
+            return StartOutcome { ok: false, code: "internal", message: "cannot detach the session daemon" }
+        },
+        .Ok(_pid) => (),
+    }
+    let attempt: u64 = 0
+    while attempt < 200 {
+        let denied = false
+        let connect_error = false
+        let probe: Option<std.os.Fd> = try {
+            .Some(std.sys.Unix.connect(sock.clone())?)
+        } catch {
+            std.sys.IoError { kind, .. } => {
+                match classify_connect_error(kind) {
+                    .Denied => denied = true,
+                    .ConnectError => connect_error = true,
+                    _ => (),
+                }
+                .None
+            },
+        }
+        match probe {
+            .Some(fd) => {
+                std.sys.Net.close_quiet(move fd)
+                return StartOutcome { ok: true, code: "", message: "" }
+            },
+            .None => (),
+        }
+        if denied {
+            return StartOutcome { ok: false, code: "connect_failed", message: "The sandbox denied access to the Unix socket; allow Unix socket access before opening a session" }
+        }
+        if connect_error {
+            return StartOutcome { ok: false, code: "connect_failed", message: "Cannot connect to the Unix socket" }
+        }
+        let text = read_log(log.clone())
+        if text.len() > prev_len {
+            let added = text[prev_len..].clone()
+            match parse_daemon_log_error(added) {
+                .Some(err) => return StartOutcome { ok: false, code: err.0.clone(), message: err.1.clone() },
+                .None => (),
+            }
+        }
+        std.sys.Clock.sleep(std.time.millis(25))
+        attempt += 1
+    }
+    let msg = "the session daemon did not become ready within 5s; see "
+    msg.push(log.clone())
+    StartOutcome { ok: false, code: "connect_failed", message: msg }
+}
+
+/// Reads a daemon PID from the `pid` file, if present and numeric.
+pub fn read_pid(path: str) -> Option<u64> needs { std.sys.Fs } {
+    let text = read_log(path)
+    let trimmed = text.trim().clone()
+    if trimmed.len() == 0 {
+        return .None
+    }
+    try {
+        .Some(std.num.parse_u64(trimmed)?)
+    } catch {
+        std.Malformed { .. } => .None,
+        std.Overflow { .. } => .None,
+    }
+}
+
+/// Whether a process with `pid` exists (signal 0 probe).
+pub fn pid_alive(pid: u64) -> bool needs { std.sys.Process } {
+    let alive: bool = try {
+        std.sys.Process.kill(pid, 0)?
+        true
+    } catch {
+        std.os.Errno { .. } => false,
+    }
+    alive
+}
+
+/// Waits up to `timeout_ms` until process `pid` is gone (0 = unknown is trivially gone).
+pub fn wait_pid_gone(pid: u64, timeout_ms: u64) -> bool needs { std.sys.Process, std.sys.Clock } {
+    if pid == 0 {
+        return true
+    }
+    let start = std.sys.Clock.now()
+    loop {
+        if !pid_alive(pid) {
+            return true
+        }
+        if core.elapsed_ms(start, std.sys.Clock.now()) >= timeout_ms {
+            return false
+        }
+        std.sys.Clock.sleep(std.time.millis(20))
+    }
+}
+
+/// Waits up to `timeout_ms` until process `pid` (0 = unknown) is gone and `sock` no longer exists.
+pub fn wait_daemon_gone(pid: u64, sock: str, timeout_ms: u64) -> bool needs { std.sys.Fs, std.sys.Process, std.sys.Clock } {
+    let start = std.sys.Clock.now()
+    loop {
+        let alive = pid > 0 && pid_alive(pid)
+        let sock_exists: bool = try {
+            std.sys.Fs.exists(sock.clone())?
+        } catch {
+            std.sys.IoError { .. } => false,
+        }
+        if !alive && !sock_exists {
+            return true
+        }
+        let now = std.sys.Clock.now()
+        if core.elapsed_ms(start, now) >= timeout_ms {
+            return false
+        }
+        std.sys.Clock.sleep(std.time.millis(20))
+    }
+}
+
+/// Removes the session socket and pid file after a forced stop.
+pub fn cleanup_session_files(sock: str, pid_file: str) needs { std.sys.Fs } {
+    let end: u64 = 0
+    for i in 0..pid_file.len() { if pid_file.byte(i) == '/' { end = i } }
+    if end > 0 { cleanup_output_files(pid_file[0..end].clone()) }
+    try {
+        std.sys.Fs.remove(sock)?
+    } catch {
+        std.sys.IoError { .. } => (),
+    }
+    try {
+        std.sys.Fs.remove(pid_file)?
+    } catch {
+        std.sys.IoError { .. } => (),
+    }
+}
+
+/// Remove only CLI output spills when this session ends, retaining crash diagnostics.
+pub fn cleanup_output_files(dir: str) needs { std.sys.Fs } {
+    let entries = try { std.sys.Fs.list(dir.clone())? } catch { std.sys.IoError { .. } => [] }
+    for i in 0..entries.len() {
+        if entries[i].name.starts_with("output-") && entries[i].name.ends_with(".txt") {
+            let path = dir.clone()
+            path.push("/")
+            path.push(entries[i].name.clone())
+            try { std.sys.Fs.remove(path)? } catch { std.sys.IoError { .. } => () }
+        }
+    }
+}
+
+test "socket failure classification reserves absence for missing and refused" {
+    assert classify_connect_error(.NotFound) is .ConnectFailed
+    assert classify_connect_error(.Other { code: 61 }) is .ConnectFailed
+    assert classify_connect_error(.Other { code: 111 }) is .ConnectFailed
+    assert classify_connect_error(.Denied) is .Denied
+    assert classify_connect_error(.Other { code: 1 }) is .Denied
+    assert classify_connect_error(.Other { code: 13 }) is .Denied
+    assert classify_connect_error(.Other { code: 24 }) is .ConnectError
+    assert classify_connect_error(.NotDir) is .ConnectError
+}
+
+test "daemon log failure lines parse into code and message" {
+    match parse_daemon_log_error("noise\nbkit: engine_unavailable: engine is missing required web tools: preview_act\n") {
+        .Some(err) => {
+            assert err.0 == "engine_unavailable"
+            assert err.1 == "engine is missing required web tools: preview_act"
+        },
+        .None => assert false,
+    }
+    match parse_daemon_log_error("nothing to see\n") {
+        .Some(err) => assert false,
+        .None => assert true,
+    }
+}

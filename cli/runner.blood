@@ -1,0 +1,223 @@
+namespace bkit
+
+struct RunnerCase { name: str, number: u64, file: str, lines: Vec<Args>, expects: bool, index: u64 }
+struct RunnerResult { name: str, file: str, passed: bool, message: str, index: u64, mocked: bool }
+
+fn runner_xml(text: str) -> str {
+    let out = ""
+    for i in 0..text.len() {
+        let b = text.byte(i)
+        if b == 38 { out.push("&amp;") } else if b == 60 { out.push("&lt;") } else if b == 62 { out.push("&gt;") } else if b == 34 { out.push("&quot;") } else if b == 39 { out.push("&apos;") } else if b == 10 { out.push("&#10;") } else if b == 13 { out.push("&#13;") } else if b == 9 { out.push("&#9;") } else if b >= 32 { out.push(text[i..(i + 1)].clone()) }
+    }
+    out
+}
+
+fn runner_files(path: str, mut files: Vec<str>) -> bool needs { std.sys.Fs } {
+    let entries: Option<Vec<std.sys.DirEntry>> = try { .Some(std.sys.Fs.list(path.clone())?) } catch { std.sys.IoError { .. } => .None }
+    if entries is .Some(items) {
+        for entry in items {
+            let child = path.clone(); child.push("/"); child.push(entry.name.clone())
+            if entry.kind is .Dir { if !runner_files(child, mut files) { return false } }
+            else if entry.name.ends_with(".bkit") { files.push(child) }
+        }
+        return true
+    }
+    if path.ends_with(".bkit") { files.push(path.clone()); return true }
+    false
+}
+
+fn runner_write(path: str, text: str) -> bool needs { std.sys.Fs } {
+    try { std.sys.write_text(path, text)?; true } catch { std.sys.IoError { .. } => false }
+}
+
+fn runner_artifacts(base: Args, report: str, index: u64, root: str, session: str) -> str needs { std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Net, std.sys.Unix, std.sys.Poll } {
+    let dir = report.clone(); dir.push("/case-"); dir.push_u64(index)
+    let made: bool = try { std.sys.Fs.create_dir_mode(dir.clone(), 448)?; true } catch { std.sys.IoError { .. } => false }
+    if !made { return "screenshot omitted: could not create the failure artifact directory" }
+    let omitted = ""
+    for op in ["snapshot", "console", "requests", "screenshot"] {
+        let a = base.clone(); a.op = op.clone(); a.positionals = []; a.no_report = true; a.timeout_ms = 2000
+        if op == "screenshot" {
+            omitted = runner_screenshot_reason(base, root, session)
+            if omitted.len() > 0 {
+                let file = dir.clone(); file.push("/screenshot.json")
+                let _ = runner_write(file, core.reply_line(failure_reply("screenshot_omitted", omitted, "none", "")))
+                continue
+            }
+            a.filename = dir.clone(); a.filename.push("/screenshot.png")
+        }
+        let reply = script_exchange_at(a, root, session)
+        let file = dir.clone(); file.push("/"); file.push(op.clone()); file.push(".json")
+        let _ = runner_write(file, core.reply_line(reply))
+    }
+    omitted
+}
+
+fn runner_execute(lines: Vec<Args>, root: str, session: str) -> core.Reply needs { std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Net, std.sys.Unix, std.sys.Poll } {
+    let reply = failure_reply("usage", "case has no commands", "none", "")
+    let mocked = false
+    for i in 0..lines.len() {
+        let a = lines[i].clone(); a.no_report = i + 1 < lines.len()
+        reply = script_exchange_at(a, root, session)
+        mocked = core.script_mock_seen(mocked, a.op.clone(), reply.ok, reply.data.clone())
+        if mocked { reply.data = core.mock_data(reply.data.clone()) }
+        if !reply.ok { return reply }
+    }
+    reply
+}
+
+fn runner_worker(move cases: Vec<RunnerCase>, move base: Args, session: str, move report: str, root: str) -> Vec<RunnerResult> needs { std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Net, std.sys.Unix, std.sys.Poll } {
+    let out: Vec<RunnerResult> = []
+    let setup = Args.new(); setup.internal = true; setup.session = session.clone(); setup.session_given = true; setup.timeout_ms = base.timeout_ms; setup.op = "open"; setup.positionals = ["about:blank"]; setup.no_report = true; setup.workers = 1; setup.report_dir = report.clone()
+    for c in cases { for line in c.lines { for secret in line.script_secrets { if !setup.script_secrets.contains(secret) { setup.script_secrets.push(secret.clone()) } } } }
+    let started = false
+    let poisoned = false
+    for c in cases {
+        let lines = c.lines.clone()
+        for i in 0..lines.len() { lines[i].session = session.clone(); lines[i].session_given = true }
+        let reply = if poisoned { failure_reply("engine_unavailable", "worker session was lost; automatic restart is disabled", "none", "") }
+        else {
+            let reset = setup.clone()
+            if started { reset.op = "runner-reset"; reset.positionals = [] }
+            let ready = script_exchange_at(reset, root, session)
+            started = true
+            if !ready.ok { ready } else { runner_execute(lines.clone(), root, session) }
+        }
+        if reply.code == "engine_unavailable" || reply.code == "no_session" || reply.code == "connect_failed" { poisoned = true }
+        let passed = reply.ok && c.expects
+        let message = if !c.expects && reply.ok {
+            if lines.len() > 0 {
+                let last = lines[lines.len() - 1].clone()
+                script_diagnostic(last.script_line, last.script_command.clone(), "case has no expect; no proof was recorded", last.script_secrets.clone())
+            } else { "case has no commands or expect; no proof was recorded" }
+        } else { reply.message.clone() }
+        if !passed && !message.starts_with("line ") {
+            let command = "case "; command.push(quote_page(c.name.clone()))
+            let number = c.number
+            if lines.len() > 0 { command = lines[0].script_command.clone(); number = lines[0].script_line }
+            message = script_diagnostic(number, command, message, setup.script_secrets.clone())
+        }
+        if !passed {
+            let omission = runner_artifacts(setup, report, c.index, root, session)
+            if omission.len() > 0 { message.push("; "); message.push(omission) }
+        }
+        let close = setup.clone(); close.op = "tabs"; close.positionals = []
+        let tabs = script_exchange_at(close, root, session)
+        if tabs.ok {
+            let ids = array_items(tabs.data, "tabs")
+            for item in ids {
+                let id: str = try { std.json.Cursor.new(std.bytes.of_str(item).view_of()).as_str()? } catch { std.json.Bad { .. } => "" }
+                if id.len() > 0 {
+                    let a = setup.clone(); a.op = "tab-close"; a.positionals = [id]
+                    let closed = script_exchange_at(a, root, session)
+                    if !closed.ok && passed { passed = false; message = "case tab cleanup failed" }
+                }
+            }
+        } else if passed { passed = false; message = "case tab cleanup could not be confirmed" }
+        if !passed && !message.starts_with("line ") {
+            let command = "case "; command.push(quote_page(c.name.clone()))
+            message = script_diagnostic(c.number, command, message, setup.script_secrets.clone())
+        }
+        out.push(RunnerResult { name: c.name.clone(), file: c.file.clone(), passed, message, index: c.index, mocked: draw(reply.data.clone(), "mocked") == "true" })
+    }
+    out
+}
+
+fn runner_reports(rows: Vec<RunnerResult>, report: str) -> bool needs { std.sys.Fs } {
+    let failures: u64 = 0
+    for row in rows { if !row.passed { failures += 1 } }
+    let json = "{\"cases\":["
+    let xml = "<?xml version=\"1.0\" encoding=\"UTF-8\"?><testsuite tests=\""; xml.push_u64(rows.len()); xml.push("\" failures=\""); xml.push_u64(failures); xml.push("\">")
+    for i in 0..rows.len() {
+        let row = rows[i].clone()
+        if i > 0 { json.push(",") }
+        json.push("{\"name\":"); json.push(quote_page(row.name.clone())); json.push(",\"file\":"); json.push(quote_page(row.file.clone())); json.push(",\"status\":"); json.push(if row.passed { "\"pass\"" } else { "\"fail\"" }); json.push(",\"message\":"); json.push(quote_page(row.message.clone())); if row.mocked { json.push(",\"mocked\":true,\"label\":\"[mock]\"") }; json.push("}")
+        xml.push("<testcase name=\""); xml.push(runner_xml(row.name.clone())); xml.push("\" file=\""); xml.push(runner_xml(row.file.clone())); xml.push("\">")
+        if !row.passed { xml.push("<failure message=\""); xml.push(runner_xml(row.message.clone())); xml.push("\"/>") }
+        if row.mocked { xml.push("<system-out>[mock]</system-out>") }
+        xml.push("</testcase>")
+    }
+    json.push("]}\n"); xml.push("</testsuite>\n")
+    let jp = report.clone(); jp.push("/results.json")
+    let xp = report.clone(); xp.push("/junit.xml")
+    let j = runner_write(jp, json); let x = runner_write(xp, xml)
+    j && x
+}
+
+fn run_test_files(a: Args) -> u8 needs { std.tasks.Tasks, std.sys.Env, std.sys.Fs, std.sys.Stdio, std.sys.Process, std.sys.Clock, std.sys.Net, std.sys.Unix, std.sys.Poll } {
+    let files: Vec<str> = []
+    for path in a.positionals { if !runner_files(path, mut files) { return local_error(a.json, "usage", "test paths must name .bkit files or directories") } }
+    files.sort()
+    let cases: Vec<RunnerCase> = []
+    for file in files {
+        let script = script_read(file, true)
+        if script.error.len() > 0 { return local_error(a.json, "usage", script.error) }
+        for c in script.cases {
+            let all = script.preparation.clone()
+            for line in c.lines { all.push(line.clone()) }
+            let prepared = prepare_script(all, a)
+            if prepared.error.len() > 0 { return local_error(a.json, "usage", prepared.error) }
+            let expects = false
+            for line in prepared.lines { if line.op == "expect" { expects = true } }
+            cases.push(RunnerCase { name: c.name.clone(), number: c.number, file: file.clone(), lines: prepared.lines.clone(), expects, index: cases.len() })
+        }
+    }
+    if cases.len() == 0 { return local_error(a.json, "usage", "no test cases found") }
+    let report = absolute_output_path(a.report_dir.clone())
+    let made: bool = try { if std.sys.Fs.exists(report.clone())? { false } else { std.sys.Fs.create_dir_mode(report.clone(), 448)?; true } } catch { std.sys.IoError { .. } => false }
+    if !made { return local_error(a.json, "usage", "report directory exists or cannot be created; choose a new directory") }
+    let count = if a.workers < cases.len() { a.workers } else { cases.len() }
+    let root = state_root()
+    let sessions: Vec<str> = []
+    for worker in 0..count {
+        let session = "runner-"; session.push_u64(std.sys.Process.pid().to_u64()); session.push("-"); session.push_u64(std.sys.Clock.now()); session.push("-"); session.push_u64(worker)
+        let _ = ensure_daemon(root, session)
+        sessions.push(session)
+    }
+    let rows: Vec<RunnerResult> = []
+    scope {
+    let tasks = Vec.new_linear<std.tasks.Task<Vec<RunnerResult>, std.tasks.NoError>>()
+    for worker in 0..count {
+        let task = fork {
+            let assigned: Vec<RunnerCase> = []
+            for i in 0..cases.len() { if i % count == worker { assigned.push(cases[i].clone()) } }
+            runner_worker(move assigned, a.clone(), sessions[worker].clone(), report.clone(), root.clone())
+        }
+        tasks.push_linear(move task)
+    }
+    Vec.drain_with(move tasks) { move task => { let results = std.tasks.Task.join_ok(move task); for result in results { rows.push(result.clone()) } } }
+    }
+    for session in sessions { let stop = Args.new(); stop.op = "kill"; stop.no_report = true; stop.session = session.clone(); stop.session_given = true; let _ = run_kill(stop, root, session) }
+    let ordered: Vec<RunnerResult> = []
+    for index in 0..cases.len() { for row in rows { if row.index == index { ordered.push(row.clone()) } } }
+    if !runner_reports(ordered, report) { return local_error(a.json, "usage", "cannot write runner reports") }
+    let failed: u64 = 0
+    for row in ordered {
+        let line = if row.passed { "PASS " } else { "FAIL " }.clone()
+        if row.mocked { line.push("[mock] ") }
+        line.push(quote_page(row.name.clone()))
+        if !row.passed { line.push(": "); line.push(quote_page(row.message.clone())); failed += 1 }
+        line.push("\n"); say(line)
+    }
+    let summary = "cases: "; summary.push_u64(cases.len()); summary.push(", failed: "); summary.push_u64(failed); summary.push("\n"); say(summary)
+    if failed == 0 { 0 } else { 1 }
+}
+
+test "runner commands use the public parser and validation contract" {
+    let examples: Vec<Vec<str>> = [["run", "flow.bkit"], ["test", "specs", "--workers", "4", "--report", "out"], ["expect", "text", "ready", "--not"], ["expect", "selector", "#o"], ["expect", "url", "https://example.com/"]]
+    for words in examples {
+        let a = parse_args(words)
+        assert a.err == ""
+        assert validate_op_args(a).is_none()
+    }
+    assert validate_op_args(parse_args(["test", "spec.bkit", "--workers", "0"])).is_some()
+    assert validate_op_args(parse_args(["test", "spec.bkit", "--workers", "33"])).is_some()
+    assert validate_op_args(parse_args(["expect", "network_idle", "x"])).is_some()
+    assert validate_op_args(parse_args(["expect", "text", ""])).is_some()
+    assert validate_op_args(parse_args(["run", "spec.bkit", "--not"])).is_some()
+    assert parse_args(["test", "spec.bkit", "--workers=2", "--report=out"]).workers == 2
+}
+
+test "JUnit escapes attributes including newline" {
+    assert runner_xml("a<&\"\nb") == "a&lt;&amp;&quot;&#10;b"
+}

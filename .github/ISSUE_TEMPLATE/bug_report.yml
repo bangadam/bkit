@@ -1,0 +1,88 @@
+---
+name: Bug report
+description: Report a reproducible problem with bkit
+title: "[Bug] "
+labels: [bug]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        Thanks for taking the time to report a bug. bkit is alpha software;
+        please include exact commands and output so the issue can be
+        reproduced.
+        Do not paste secrets, cookies, session state files, or full
+        environment dumps.
+  - type: textarea
+    id: what-happened
+    attributes:
+      label: What happened?
+      description: >-
+        Describe the actual behavior and what you expected instead.
+    validations:
+      required: true
+  - type: textarea
+    id: steps
+    attributes:
+      label: Steps to reproduce
+      description: >-
+        Exact commands, fixture URL or minimal HTML, and observed output.
+        Add `--json` output when relevant.
+      render: shell
+    validations:
+      required: true
+  - type: input
+    id: bkit-version
+    attributes:
+      label: bkit version
+      description: Output of `bkit --version`
+      placeholder: bkit 0.1.0
+    validations:
+      required: true
+  - type: input
+    id: blood-version
+    attributes:
+      label: Blood version
+      description: Output of `blood --version`
+      placeholder: blood 0.0.19
+    validations:
+      required: true
+  - type: input
+    id: engine
+    attributes:
+      label: Dormer engine
+      description: >-
+        How the engine is installed and which one you used (pinned
+        `danielwh2/dormer@24a24bd`, local fork, or a path in
+        `BKIT_PINNED_ENGINE`).
+      placeholder: pinned 24a24bd / local fork / /path/to/dormer
+    validations:
+      required: true
+  - type: input
+    id: macos
+    attributes:
+      label: macOS version and hardware
+      description: Output of `sw_vers -productVersion` and `uname -m`
+      placeholder: 15.2 arm64
+    validations:
+      required: true
+  - type: textarea
+    id: logs
+    attributes:
+      label: Logs and diagnostics
+      description: >-
+        Relevant stderr, exit code, and daemon log path if available.
+        Remove any secrets first.
+      render: text
+    validations:
+      required: false
+  - type: checkboxes
+    id: checks
+    attributes:
+      label: Checks
+      options:
+        - label: I searched existing issues and ADRs for this problem.
+          required: true
+        - label: >-
+            This report contains no secrets, credentials, or private page
+            content.
+          required: true

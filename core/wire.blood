@@ -1,0 +1,574 @@
+namespace core
+
+/// Protocol version between `bkit` client and `bkit` daemon.
+pub const WIRE_VERSION: u64 = 1
+
+/// One client request. Every field but `op` is optional on the wire.
+pub struct Request {
+    pub v: u64,
+    pub op: str,
+    pub session: str,
+    pub tab: str,
+    pub arg: str,
+    pub value: str,
+    pub path: str,
+    pub width: i64,
+    pub height: i64,
+    pub x: i64,
+    pub y: i64,
+    pub timeout_ms: u64,
+    pub as_json: bool,
+    pub raw: bool,
+    pub native: bool,
+    pub submit: bool,
+    pub clear: bool,
+    pub within: str,
+    pub interactive: bool,
+    pub all: bool,
+    pub no_wait: bool,
+    pub no_report: bool,
+    pub secret: bool,
+    pub secrets: Vec<str>,
+    pub isolated: bool,
+    pub persistent: bool,
+    pub download_dir: str,
+    pub root: str,
+    pub paths: Vec<str>,
+    pub trust_localhost: bool,
+    pub hold_dialogs: bool,
+    pub full_page: bool,
+}
+
+/// A request with only `v` and `op` set.
+pub fn Request.of(op: str) -> Request {
+    Request {
+        v: WIRE_VERSION,
+        op: op.clone(),
+        session: "",
+        tab: "",
+        arg: "",
+        value: "",
+        path: "",
+        width: 0,
+        height: 0,
+        x: 0,
+        y: 0,
+        timeout_ms: 0,
+        as_json: false,
+        raw: false,
+        native: false,
+        submit: false,
+        clear: false,
+        within: "",
+        interactive: false,
+        all: false,
+        no_wait: false,
+        no_report: false,
+        secret: false,
+        secrets: [],
+        isolated: false,
+        persistent: false,
+        download_dir: "",
+        root: "",
+        paths: [],
+        trust_localhost: false,
+        hold_dialogs: false,
+        full_page: false,
+    }
+}
+
+/// Encodes `r` as one JSON object on a single line.
+pub fn encode_request(r: Request) -> str {
+    let out = std.bytes.Bytes.with_capacity(320)
+    out.push_str("{\"v\":")
+    out.push_u64(r.v)
+    out.push_str(",\"op\":")
+    std.json.push_str(mut out, r.op)
+    out.push_str(",\"session\":")
+    std.json.push_str(mut out, r.session)
+    out.push_str(",\"tab\":")
+    std.json.push_str(mut out, r.tab)
+    out.push_str(",\"arg\":")
+    std.json.push_str(mut out, r.arg)
+    out.push_str(",\"value\":")
+    std.json.push_str(mut out, r.value)
+    out.push_str(",\"path\":")
+    std.json.push_str(mut out, r.path)
+    out.push_str(",\"width\":")
+    out.push_i64(r.width)
+    out.push_str(",\"height\":")
+    out.push_i64(r.height)
+    out.push_str(",\"x\":")
+    out.push_i64(r.x)
+    out.push_str(",\"y\":")
+    out.push_i64(r.y)
+    out.push_str(",\"timeout\":")
+    out.push_u64(r.timeout_ms)
+    out.push_str(",\"json\":")
+    out.push_str(if r.as_json { "true" } else { "false" })
+    out.push_str(",\"raw\":")
+    out.push_str(if r.raw { "true" } else { "false" })
+    out.push_str(",\"native\":")
+    out.push_str(if r.native { "true" } else { "false" })
+    out.push_str(",\"submit\":")
+    out.push_str(if r.submit { "true" } else { "false" })
+    out.push_str(",\"within\":")
+    std.json.push_str(mut out, r.within)
+    out.push_str(",\"interactive\":")
+    out.push_str(if r.interactive { "true" } else { "false" })
+    out.push_str(",\"all\":")
+    out.push_str(if r.all { "true" } else { "false" })
+    out.push_str(",\"no_wait\":")
+    out.push_str(if r.no_wait { "true" } else { "false" })
+    out.push_str(",\"secret\":")
+    out.push_str(if r.secret { "true" } else { "false" })
+    out.push_str(",\"secrets\":[")
+    for i in 0..r.secrets.len() { if i > 0 { out.push_byte(',') }; std.json.push_str(mut out, r.secrets[i].clone()) }
+    out.push_byte(']')
+    out.push_str(",\"no_report\":")
+    out.push_str(if r.no_report { "true" } else { "false" })
+    out.push_str(",\"isolated\":")
+    out.push_str(if r.isolated { "true" } else { "false" })
+    out.push_str(",\"persistent\":")
+    out.push_str(if r.persistent { "true" } else { "false" })
+    out.push_str(",\"download_dir\":")
+    std.json.push_str(mut out, r.download_dir)
+    out.push_str(",\"root\":")
+    std.json.push_str(mut out, r.root)
+    out.push_str(",\"paths\":[")
+    for i in 0..r.paths.len() {
+        if i > 0 { out.push_byte(',') }
+        std.json.push_str(mut out, r.paths[i].clone())
+    }
+    out.push_str("],\"trust_localhost\":")
+    out.push_str(if r.trust_localhost { "true" } else { "false" })
+    out.push_str(",\"hold_dialogs\":")
+    out.push_str(if r.hold_dialogs { "true" } else { "false" })
+    out.push_str(",\"full_page\":")
+    out.push_str(if r.full_page { "true" } else { "false" })
+    out.push_str(",\"clear\":")
+    out.push_str(if r.clear { "true" } else { "false" })
+    out.push_str("}")
+    std.bytes.to_str(out.view_of()) ?? "{}"
+}
+
+/// Decodes one request line. Unknown fields are ignored; a non-object is `Bad`.
+pub fn decode_request(bytes: [u8]) -> Request fails { std.json.Bad } {
+    let c = std.json.Cursor.new(bytes)
+    let req = Request.of(c.str_or("op", "")?)
+    req.v = c.u64_or("v", WIRE_VERSION)?
+    req.session = c.str_or("session", "")?
+    req.tab = c.str_or("tab", "")?
+    req.arg = c.str_or("arg", "")?
+    req.value = c.str_or("value", "")?
+    req.path = c.str_or("path", "")?
+    req.width = c.i64_or("width", 0)?
+    req.height = c.i64_or("height", 0)?
+    req.x = c.i64_or("x", 0)?
+    req.y = c.i64_or("y", 0)?
+    req.timeout_ms = c.u64_or("timeout", 0)?
+    req.as_json = c.bool_or("json", false)?
+    req.raw = c.bool_or("raw", false)?
+    req.native = c.bool_or("native", false)?
+    req.submit = c.bool_or("submit", false)?
+    req.clear = c.bool_or("clear", false)?
+    req.within = c.str_or("within", "")?
+    req.interactive = c.bool_or("interactive", false)?
+    req.all = c.bool_or("all", false)?
+    req.no_wait = c.bool_or("no_wait", false)?
+    req.no_report = c.bool_or("no_report", false)?
+    req.secret = c.bool_or("secret", false)?
+    if c.get_field("secrets")? is .Some(secrets) {
+        loop { match secrets.next_elem()? { .None => break, .Some(value) => req.secrets.push(value.as_str()?) } }
+    }
+    req.isolated = c.bool_or("isolated", false)?
+    req.persistent = c.bool_or("persistent", false)?
+    req.download_dir = c.str_or("download_dir", "")?
+    req.root = c.str_or("root", "")?
+    req.trust_localhost = c.bool_or("trust_localhost", false)?
+    req.hold_dialogs = c.bool_or("hold_dialogs", false)?
+    req.full_page = c.bool_or("full_page", false)?
+    if c.get_field("paths")? is .Some(paths) {
+        loop {
+            match paths.next_elem()? {
+                .None => break,
+                .Some(path) => req.paths.push(path.as_str()?),
+            }
+        }
+    }
+    req
+}
+
+test "optional request secrets round trip without changing legacy defaults" {
+    let request = Request.of("eval")
+    request.secrets = ["fixture-one", "fixture\n\"two"]
+    let line = encode_request(request)
+    let back = decode_request(std.bytes.of_str(line).view_of()) ?? Request.of("")
+    assert back.v == WIRE_VERSION
+    assert back.secrets.len() == 2
+    assert back.secrets[0] == "fixture-one"
+    assert back.secrets[1] == "fixture\n\"two"
+    let legacy = decode_request(std.bytes.of_str("{\"op\":\"eval\"}").view_of()) ?? Request.of("")
+    assert legacy.secrets.len() == 0
+    assert Request.of("eval").secrets.len() == 0
+}
+
+test "request round trips" {
+    let r = Request.of("click")
+    r.arg = "e12"
+    r.session = "e2e"
+    r.tab = "t1"
+    r.value = "hello \"world\""
+    r.path = "/tmp/a.png"
+    r.width = 1280
+    r.height = 800
+    r.x = -3
+    r.y = 42
+    r.timeout_ms = 5000
+    r.as_json = true
+    r.raw = true
+    r.native = true
+    r.submit = true
+    r.clear = true
+    r.within = "e5"
+    r.interactive = true
+    r.all = true
+    r.no_wait = true
+    r.no_report = true
+    r.secret = true
+    r.isolated = true
+    r.persistent = true
+    r.download_dir = "/tmp/downloads"
+    r.root = "/tmp/local-app"
+    let line = encode_request(r)
+    let bytes = std.bytes.of_str(line)
+    let back = decode_request(bytes.view_of()) ?? Request.of("")
+    assert back.v == 1
+    assert back.op == "click"
+    assert back.arg == "e12"
+    assert back.session == "e2e"
+    assert back.tab == "t1"
+    assert back.value == "hello \"world\""
+    assert back.path == "/tmp/a.png"
+    assert back.width == 1280
+    assert back.height == 800
+    assert back.x == -3
+    assert back.y == 42
+    assert back.timeout_ms == 5000
+    assert back.as_json
+    assert back.raw
+    assert back.native
+    assert back.submit
+    assert back.clear
+    assert back.within == "e5"
+    assert back.interactive
+    assert back.all
+    assert back.no_wait
+    assert back.no_report
+    assert back.secret
+    assert back.isolated
+    assert back.persistent
+    assert back.download_dir == "/tmp/downloads"
+    assert back.root == "/tmp/local-app"
+}
+
+test "request defaults round trip" {
+    let r = Request.of("list")
+    let line = encode_request(r)
+    assert line.contains("\"v\":1")
+    assert line.contains("\"op\":\"list\"")
+    assert line.contains("\"json\":false")
+    let back = decode_request(std.bytes.of_str(line).view_of()) ?? Request.of("")
+    assert back.v == 1
+    assert back.op == "list"
+    assert back.session == ""
+    assert back.timeout_ms == 0
+    assert !back.as_json
+    assert !back.raw
+    assert !back.native
+    assert !back.submit
+    assert !back.clear
+}
+
+test "decode rejects a non-object" {
+    let decoded: Option<Request> = try {
+        .Some(decode_request(std.bytes.of_str("[]").view_of())?)
+    } catch {
+        std.json.Bad { .. } => .None,
+    }
+    assert decoded.is_none()
+}
+
+/// One decoded daemon reply: `{"ok":true,"data":RAW}` or `{"ok":false,"code":CODE,"message":MSG}`.
+pub struct Reply {
+    pub ok: bool,
+    pub code: str,
+    pub message: str,
+    pub data: str,
+    pub effect: str,
+    pub next: str,
+    pub joined: bool,
+    pub tabs: i64,
+    pub report: str,
+}
+
+/// `{"ok":true,"data":RAW}`. `RAW` is spliced verbatim so engine JSON is never re-encoded.
+pub fn ok_line(raw_json: [u8]) -> str {
+    let out = std.bytes.Bytes.with_capacity(raw_json.len() + 32)
+    out.push_str("{\"ok\":true,\"data\":")
+    out.push_bytes(raw_json)
+    out.push_str("}")
+    std.bytes.to_str(out.view_of()) ?? "{\"ok\":false,\"code\":\"internal\",\"message\":\"non-utf8\"}"
+}
+
+/// `{"ok":false,"code":CODE,"message":MSG}`.
+pub fn err_line(code: str, message: str) -> str {
+    let out = std.bytes.Bytes.with_capacity(256)
+    out.push_str("{\"ok\":false,\"code\":")
+    std.json.push_str(mut out, code)
+    out.push_str(",\"message\":")
+    std.json.push_str(mut out, message)
+    out.push_str("}")
+    std.bytes.to_str(out.view_of()) ?? "{\"ok\":false,\"code\":\"internal\",\"message\":\"non-utf8\"}"
+}
+
+/// Adds optional metadata beside the untouched data payload.
+pub fn reply_line(r: Reply) -> str {
+    let base = if r.ok { ok_line(std.bytes.of_str(r.data).view_of()) } else { err_line(r.code, r.message) }
+    let out = base[0..base.len() - 1].clone()
+    if !r.ok {
+        out.push(",\"data\":")
+        out.push(r.data.clone())
+    }
+    if r.effect.len() > 0 {
+        out.push(",\"effect\":")
+        let quoted = std.bytes.Bytes.with_capacity(32)
+        std.json.push_str(mut quoted, r.effect)
+        out.push(std.bytes.to_str(quoted.view_of()) ?? "\"unknown\"")
+        out.push(",\"next\":")
+        let next = std.bytes.Bytes.with_capacity(r.next.len() + 8)
+        std.json.push_str(mut next, r.next)
+        out.push(std.bytes.to_str(next.view_of()) ?? "\"\"")
+    }
+    if r.report.len() > 0 {
+        out.push(",\"report\":")
+        out.push(r.report.clone())
+    }
+    if r.tabs >= 0 {
+        out.push(",\"joined\":")
+        out.push(if r.joined { "true" } else { "false" })
+        out.push(",\"tabs\":")
+        out.push_i64(r.tabs)
+    }
+    out.push("}")
+    out
+}
+
+/// Decodes one daemon reply line. Anything that is not `{ok, data|code, message}` is `malformed_reply`.
+pub fn parse_reply(line: str) -> Reply {
+    let parsed: Option<Reply> = try {
+        let c = std.json.Cursor.new(std.bytes.of_str(line).view_of())
+        let ok = (c.get_field("ok")? ?? c).as_bool()?
+        let code = c.str_or("code", "")?
+        let message = c.str_or("message", "")?
+        let data_c: Option<std.json.Cursor> = c.get_field("data")?
+        if ok && data_c.is_none() { return Reply { ok: false, code: "malformed_reply", message: "Successful daemon reply is missing data", data: "{}", effect: "unknown", next: "", joined: false, tabs: -1, report: "" } }
+        let data = match data_c {
+            .Some(d) => (std.bytes.to_str(d.raw() ?? std.bytes.of_str("{}").view_of()) ?? "{}").clone(),
+            .None => "{}".clone(),
+        }
+        let report_c: Option<std.json.Cursor> = c.get_field("report")?
+        let report = match report_c {
+            .Some(d) => (std.bytes.to_str(d.raw() ?? std.bytes.of_str("{}").view_of()) ?? "{}").clone(),
+            .None => "".clone(),
+        }
+        .Some(Reply { ok: ok, code: code.clone(), message: message.clone(), data: data, effect: c.str_or("effect", "")?, next: c.str_or("next", "")?, joined: c.bool_or("joined", false)?, tabs: c.i64_or("tabs", -1)?, report })
+    } catch {
+        std.json.Bad { .. } => .None,
+    }
+    match parsed {
+        .None => Reply { ok: false, code: "malformed_reply", message: "Daemon reply is not valid JSON", data: "{}", effect: "unknown", next: "", joined: false, tabs: -1, report: "" },
+        .Some(r) => {
+            if !r.ok && r.code.len() == 0 {
+                Reply { ok: false, code: "malformed_reply", message: "Daemon reply is missing ok/code", data: "{}", effect: "unknown", next: "", joined: false, tabs: -1, report: "" }
+            } else {
+                r
+            }
+        },
+    }
+}
+
+/// Redact string values while preserving JSON keys and escaping.
+pub fn redact_reply_json(raw: str, secrets: Vec<str>) -> str {
+    let out = std.bytes.Bytes.with_capacity(raw.len())
+    let at: u64 = 0
+    let depth: i64 = 0
+    let key = ""
+    while at < raw.len() {
+        if raw.byte(at) != '"' {
+            if raw.byte(at) == '{' || raw.byte(at) == '[' { depth += 1 }
+            if raw.byte(at) == '}' || raw.byte(at) == ']' { depth -= 1 }
+            out.push_str(raw[at..at + 1].clone())
+            at += 1
+            continue
+        }
+        let start = at
+        at += 1
+        while at < raw.len() {
+            if raw.byte(at) == '\\' { at += 2; continue }
+            if raw.byte(at) == '"' { at += 1; break }
+            at += 1
+        }
+        if at > raw.len() { return raw.clone() }
+        let next = at
+        while next < raw.len() && (raw.byte(next) == ' ' || raw.byte(next) == '\n' || raw.byte(next) == '\r' || raw.byte(next) == '\t') { next += 1 }
+        let token = raw[start..at].clone()
+        if next < raw.len() && raw.byte(next) == ':' {
+            if depth == 1 { key = try { std.json.Cursor.new(std.bytes.of_str(token.clone()).view_of()).as_str()?.clone() } catch { std.json.Bad { .. } => "".clone() } }
+            out.push_str(token)
+            continue
+        }
+        if depth == 1 && (key == "code" || key == "effect") { out.push_str(token); continue }
+        let value = try { std.json.Cursor.new(std.bytes.of_str(token).view_of()).as_str()?.clone() } catch { std.json.Bad { .. } => return raw.clone() }
+        for secret in secrets {
+            if secret.len() > 0 {
+                // A bounded request body may contain only a prefix of a long env value.
+                if value.len() >= 32 && secret.len() > value.len() && secret.starts_with(value.clone()) { value = "[redacted]" }
+                value = value.replace(secret.clone(), "[redacted]")
+                let escaped = std.bytes.Bytes.new()
+                std.json.push_str(mut escaped, secret.clone())
+                let encoded = std.bytes.to_str(escaped.view_of()) ?? "\"\""
+                if encoded.len() > 2 && encoded[1..encoded.len() - 1] != secret { value = value.replace(encoded[1..encoded.len() - 1].clone(), "[redacted]") }
+            }
+        }
+        std.json.push_str(mut out, value)
+    }
+    std.bytes.to_str(out.view_of()) ?? raw.clone()
+}
+
+test "secret redaction preserves wire keys and quote escaping" {
+    let raw = "{\"data\":{\"text\":\"a\\\"b\"},\"report\":{\"lines\":[\"a\"]}}"
+    let safe = redact_reply_json(raw, ["a", "\""])
+    assert safe.contains("\"data\":")
+    assert safe.contains("\"report\":")
+    assert safe.contains("[redacted][redacted]b")
+    assert parse_reply("{\"ok\":true,\"data\":{}}").ok
+    let valid = try { std.json.Cursor.new(std.bytes.of_str(safe).view_of()).get_field("data")?.is_some() } catch { std.json.Bad { .. } => false }
+    assert valid
+}
+
+test "request body redaction covers truncated env prefixes and formatted JSON" {
+    let secret = ""
+    for i in 0..80 { secret.push("x") }
+    let prefix = secret[0..40].clone()
+    let raw = "{\"data\":{\"requestBody\":"
+    raw.push(quote_text(prefix))
+    raw.push("}}")
+    assert !redact_reply_json(raw, [secret]).contains(prefix)
+    let raw = "{\"data\":{\"text\":\"requestBody: \\\"line1\\\\nline2\\\"\"}}"
+    assert !redact_reply_json(raw, ["line1\nline2"]).contains("line1")
+}
+
+/// CLI exit code for an error code from the reply taxonomy (ADR-0005).
+pub fn exit_code_for(code: str) -> u8 {
+    if code == "usage" {
+        return 2
+    }
+    if code == "no_session" || code == "connect_failed" || code == "engine_unavailable" {
+        return 3
+    }
+    if code == "no_tab" || code == "policy" || code == "timeout" || code == "unknown_tab" || code == "navigation_failed" || code == "javascript" || code == "operation_failed" || code == "invalid_arguments" {
+        return 4
+    }
+    if code == "stale_ref" {
+        return 6
+    }
+    if code == "not_found" || code == "incomplete" {
+        return 7
+    }
+    if code == "unsupported_version" || code == "wrong_session" || code == "malformed_reply" || code == "internal" {
+        return 1
+    }
+    4
+}
+
+test "ok_line splices raw engine JSON verbatim" {
+    let line = ok_line(std.bytes.of_str("{\"url\":\"about:blank\",\"x\":{\"y\":[1,2]}}").view_of())
+    assert line == "{\"ok\":true,\"data\":{\"url\":\"about:blank\",\"x\":{\"y\":[1,2]}}}"
+}
+
+test "err_line escapes code and message" {
+    let line = err_line("unknown_tab", "No tab \"default\"")
+    assert line == "{\"ok\":false,\"code\":\"unknown_tab\",\"message\":\"No tab \\\"default\\\"\"}"
+}
+
+test "parse_reply reads ok data and error replies" {
+    let ok = parse_reply("{\"ok\":true,\"data\":{\"url\":\"about:blank\",\"n\":1}}")
+    assert ok.ok
+    assert ok.data == "{\"url\":\"about:blank\",\"n\":1}"
+    let bad = parse_reply("{\"ok\":false,\"code\":\"unknown_tab\",\"message\":\"No tab\"}")
+    assert !bad.ok
+    assert bad.code == "unknown_tab"
+    assert bad.message == "No tab"
+}
+
+test "reply metadata round trips beside untouched engine data" {
+    let raw = "{ \"url\" : \"about:blank\", \"future\" : [1, 2] }"
+    let reply = Reply { ok: true, code: "", message: "", data: raw.clone(), effect: "", next: "", joined: true, tabs: 2, report: "{\"lines\":[\"clicked\"],\"changed\":null,\"console_errors\":0}" }
+    let line = reply_line(reply)
+    assert line.contains(raw)
+    let back = parse_reply(line)
+    assert back.data == raw
+    assert back.joined
+    assert back.tabs == 2
+    assert back.report.contains("\"changed\":null")
+    let old = parse_reply("{\"ok\":true,\"data\":{}}")
+    assert old.effect == ""
+    assert old.next == ""
+    assert !old.joined
+    assert old.tabs == -1
+}
+
+test "failed replies preserve effect and raw engine data" {
+    let reply = Reply { ok: false, code: "occluded_target", message: "Covered", data: "{ \"outcome\":\"rejected\" }", effect: "none", next: "bkit snapshot", joined: false, tabs: -1, report: "" }
+    let back = parse_reply(reply_line(reply))
+    assert !back.ok
+    assert back.effect == "none"
+    assert back.next == "bkit snapshot"
+    assert back.data == reply.data
+}
+
+test "parse_reply flags malformed replies" {
+    assert parse_reply("{\"ok\":true}").code == "malformed_reply"
+    assert parse_reply("{\"code\":\"operation_failed\"}").code == "malformed_reply"
+    assert parse_reply("not json").code == "malformed_reply"
+    assert parse_reply("{}").code == "malformed_reply"
+    assert parse_reply("[]").code == "malformed_reply"
+}
+
+test "exit codes follow the taxonomy" {
+    assert exit_code_for("usage") == 2
+    assert exit_code_for("no_session") == 3
+    assert exit_code_for("connect_failed") == 3
+    assert exit_code_for("engine_unavailable") == 3
+    assert exit_code_for("policy") == 4
+    assert exit_code_for("timeout") == 4
+    assert exit_code_for("unknown_tab") == 4
+    assert exit_code_for("navigation_failed") == 4
+    assert exit_code_for("javascript") == 4
+    assert exit_code_for("operation_failed") == 4
+    assert exit_code_for("invalid_arguments") == 4
+    assert exit_code_for("no_tab") == 4
+    assert exit_code_for("stale_ref") == 6
+    assert exit_code_for("unsupported_version") == 1
+    assert exit_code_for("wrong_session") == 1
+    assert exit_code_for("malformed_reply") == 1
+    assert exit_code_for("something_else") == 4
+    assert exit_code_for("occluded_target") == 4
+    assert exit_code_for("stale_target") == 4
+    assert exit_code_for("ambiguous_target") == 4
+    assert exit_code_for("profile_in_use") == 4
+    assert exit_code_for("process_terminated") == 4
+    assert exit_code_for("human_control") == 4
+    assert exit_code_for("unsupported_backend") == 4
+}

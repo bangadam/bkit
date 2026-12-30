@@ -1,0 +1,8 @@
+build/
+.blood/
+.scratch/
+__pycache__/
+.DS_Store
+*.pyc
+.pytest_cache/
+.ruff_cache/

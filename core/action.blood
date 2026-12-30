@@ -1,0 +1,286 @@
+namespace core
+
+/// One validated `press` chord: the key name plus its `+`-joined modifiers (empty when none).
+pub struct KeyChord {
+    pub key: str,
+    pub modifiers: str,
+}
+
+/// A local usage failure while validating an action argument.
+pub struct ActionError {
+    pub code: str,
+    pub message: str,
+}
+
+/// The only keys the engine's responder path accepts.
+pub const KEY_LIST: str = "printable characters, Enter, Tab, Escape, Space, ArrowLeft, ArrowRight, ArrowUp, ArrowDown, Backspace, Delete, Home, End, PageUp, PageDown, F1–F20"
+
+/// The only modifier names the engine accepts, joined with `+` before the key.
+pub const MODIFIER_LIST: str = "Shift, Control, Option, Command"
+
+/// Whether `key` is one of the engine's known key names.
+pub fn valid_key(key: str) -> bool {
+    key == "Enter" || key == "Tab" || key == "Escape" || key == "Space" || key == "ArrowLeft" || key == "ArrowRight" || key == "ArrowUp" || key == "ArrowDown"
+}
+
+pub fn valid_full_key(key: str) -> bool {
+    if valid_key(key) || key == "Backspace" || key == "Delete" || key == "Home" || key == "End" || key == "PageUp" || key == "PageDown" { return true }
+    if key.len() == 1 { return key.byte(0) >= 32 && key.byte(0) != 127 }
+    if key.starts_with("F") {
+        let number: u64 = try { std.num.parse_u64(key[1..key.len()])? } catch { std.Malformed { .. } => 0, std.Overflow { .. } => 0 }
+        return number >= 1 && number <= 20
+    }
+    false
+}
+
+test "full keyboard accepts printable editing and function keys" {
+    assert valid_full_key("a")
+    assert valid_full_key("7")
+    assert valid_full_key("Backspace")
+    assert valid_full_key("F20")
+    assert !valid_full_key("F21")
+    assert parse_key_chord("Command+a").is_ok()
+    assert parse_key_chord("+").is_ok()
+    let plus = match parse_key_chord("Shift++") { .Ok(chord) => chord, .Err(_) => KeyChord { key: "", modifiers: "" } }
+    assert plus.key == "+" && plus.modifiers == "Shift"
+}
+
+/// Whether `name` is one of the engine's known modifier names.
+pub fn valid_modifier(name: str) -> bool {
+    name == "Shift" || name == "Control" || name == "Option" || name == "Command"
+}
+
+fn unknown_key_error(label: str) -> ActionError {
+    let msg = "unknown key `"
+    msg.push(label)
+    msg.push("`; allowed keys: ")
+    msg.push(KEY_LIST.clone())
+    msg.push(" (modifiers ")
+    msg.push(MODIFIER_LIST.clone())
+    msg.push(" join with `+`, e.g. Shift+Tab)")
+    ActionError { code: "usage", message: msg }
+}
+
+fn unknown_modifier_error(label: str) -> ActionError {
+    let msg = "unknown modifier `"
+    msg.push(label)
+    msg.push("`; allowed modifiers: ")
+    msg.push(MODIFIER_LIST.clone())
+    msg.push(" (join with `+` before the key, e.g. Shift+Tab)")
+    ActionError { code: "usage", message: msg }
+}
+
+/// Splits `spec` into modifiers and key: `Shift+Tab` -> key `Tab`, modifiers `Shift`.
+///
+/// Every segment must be non-empty; all but the last are modifiers, the last is the key.
+pub fn parse_key_chord(spec: str) -> Result<KeyChord, ActionError> {
+    if spec == "+" { return .Ok(KeyChord { key: "+", modifiers: "" }) }
+    if spec.ends_with("++") && spec.len() > 2 {
+        let base = spec[0..spec.len() - 1].clone()
+        base.push("Space")
+        match parse_key_chord(base) {
+            .Ok(chord) => return .Ok(KeyChord { key: "+", modifiers: chord.modifiers.clone() }),
+            .Err(error) => return .Err(error),
+        }
+    }
+    let parts = spec.split("+")
+    if parts.len() == 0 {
+        return .Err(unknown_key_error(""))
+    }
+    let last = parts.len() - 1
+    let key = parts[last].clone()
+    if key.len() == 0 {
+        return .Err(unknown_key_error(key))
+    }
+    if !valid_full_key(key) {
+        return .Err(unknown_key_error(key))
+    }
+    let mods: Vec<str> = []
+    for i in 0..last {
+        let name = parts[i].clone()
+        if name.len() == 0 {
+            return .Err(unknown_modifier_error(name))
+        }
+        if !valid_modifier(name) {
+            return .Err(unknown_modifier_error(name))
+        }
+        mods.push(name)
+    }
+    .Ok(KeyChord { key: key, modifiers: std.text.join(mods, "+") })
+}
+
+/// Validate an `upload` file name: it must be one plain file name within `--upload-root`,
+/// never a path with `/` or traversal (`..`). Returns the usage message when rejected.
+pub fn upload_name_error(name: str) -> Option<str> {
+    if name.len() == 0 {
+        return .Some("upload needs a file name within --upload-root")
+    }
+    if name.contains("/") || name.contains("..") {
+        let msg = "upload path `"
+        msg.push(name)
+        msg.push("` must be a plain file name within --upload-root (no `/` or `..`)")
+        return .Some(msg)
+    }
+    .None
+}
+
+/// Preserve the legacy filename relative to upload-root on paths-capable engines.
+pub fn upload_paths_for_root(paths: Vec<str>, value: str, root: str) -> Vec<str> {
+    if paths.len() != 1 || root.len() == 0 || upload_name_error(value).is_some() { return paths.clone() }
+    let file = root.clone()
+    if !file.ends_with("/") { file.push("/") }
+    file.push(value)
+    [file]
+}
+
+test "single filename keeps its upload-root meaning when paths support is added" {
+    assert upload_paths_for_root(["/cwd/file.txt"], "file.txt", "/files")[0] == "/files/file.txt"
+    assert upload_paths_for_root(["/cwd/file.txt"], "/cwd/file.txt", "/files")[0] == "/cwd/file.txt"
+    assert upload_paths_for_root(["/cwd/a", "/cwd/b"], "a", "/files").len() == 2
+}
+
+/// Message used when a role target cannot be proven absent because the scene is truncated.
+pub const ROLE_INCOMPLETE_MESSAGE: str = "A complete scene is required to resolve a role across frames; use a ref"
+
+/// Resolve a role over the complete engine scene, including cross-origin frame rows.
+pub fn role_scene_locator(rows: Vec<PageRow>, role: str, name: str) -> Result<str, ActionError> {
+    let locator = ""
+    let count: u64 = 0
+    for row in rows {
+        if row.element.role == role && row.element.name == name {
+            count += 1
+            locator = "scene-node="
+            locator.push(row.element.native.clone())
+        }
+    }
+    if count > 1 { return .Err(ActionError { code: "ambiguous_target", message: "Several elements have that role and name, including frame rows; no action was sent" }) }
+    if count == 0 { return .Err(ActionError { code: "operation_failed", message: "No element has that role and name; no action was sent" }) }
+    .Ok(locator)
+}
+
+test "role resolution includes frame nodes and refuses duplicates across frames" {
+    let rows = page_rows("{\"nodes\":[{\"nodeKey\":\"frame:1\",\"role\":\"button\",\"name\":\"Bayar\"}]}") ?? []
+    let locator = match role_scene_locator(rows.clone(), "button", "Bayar") { .Ok(value) => value, .Err(_) => "" }
+    assert locator == "scene-node=frame:1"
+    rows.push(rows[0].clone())
+    assert match role_scene_locator(rows, "button", "Bayar") { .Ok(_) => false, .Err(error) => error.code == "ambiguous_target" }
+    assert match role_scene_locator([], "button", "Missing") { .Ok(_) => false, .Err(error) => error.code == "operation_failed" }
+}
+
+/// Resolve a role target against the visible scene rows even when a skipped unsupported frame
+/// truncated the scene.
+///
+/// A unique visible match resolves regardless of truncation. An absent role on a truncated
+/// scene is `incomplete` immediately only with `no_wait`; otherwise the caller retries on
+/// `operation_failed` until the deadline and then reports `incomplete`.
+pub fn role_target_locator(rows: Vec<PageRow>, role: str, name: str, truncated: bool, no_wait: bool) -> Result<str, ActionError> {
+    match role_scene_locator(rows, role, name) {
+        .Ok(locator) => .Ok(locator),
+        .Err(error) => {
+            if error.code == "operation_failed" && truncated && no_wait {
+                return .Err(ActionError { code: "incomplete", message: ROLE_INCOMPLETE_MESSAGE.clone() })
+            }
+            .Err(error)
+        },
+    }
+}
+
+test "role target resolves visible rows under a truncated scene and reports absence as incomplete" {
+    let rows = page_rows("{\"truncated\":true,\"nodes\":[{\"nodeKey\":\"root:1\",\"role\":\"button\",\"name\":\"Parent action\"}]}") ?? []
+    let visible = match role_target_locator(rows.clone(), "button", "Parent action", true, false) { .Ok(value) => value, .Err(_) => "" }
+    assert visible == "scene-node=root:1"
+    assert match role_target_locator(rows.clone(), "button", "Skipped action", true, true) { .Ok(_) => false, .Err(error) => error.code == "incomplete" && error.message == ROLE_INCOMPLETE_MESSAGE }
+    assert match role_target_locator(rows.clone(), "button", "Skipped action", true, false) { .Ok(_) => false, .Err(error) => error.code == "operation_failed" }
+    assert match role_target_locator(rows.clone(), "button", "Skipped action", false, true) { .Ok(_) => false, .Err(error) => error.code == "operation_failed" }
+    rows.push(rows[0].clone())
+    assert match role_target_locator(rows, "button", "Parent action", true, false) { .Ok(_) => false, .Err(error) => error.code == "ambiguous_target" }
+}
+
+/// Wait conditions accepted by the engine's `preview_wait_for`.
+pub fn valid_wait_condition(cond: str) -> bool {
+    cond == "selector" || cond == "text" || cond == "url" || cond == "network_idle"
+}
+
+/// Whether a wait condition needs a VALUE (`network_idle` is the only one that does not).
+pub fn wait_needs_value(cond: str) -> bool {
+    cond != "network_idle"
+}
+
+test "wait conditions and their value requirements" {
+    assert valid_wait_condition("selector")
+    assert valid_wait_condition("text")
+    assert valid_wait_condition("url")
+    assert valid_wait_condition("network_idle")
+    assert !valid_wait_condition("visible")
+    assert !valid_wait_condition("")
+    assert wait_needs_value("selector")
+    assert wait_needs_value("text")
+    assert wait_needs_value("url")
+    assert !wait_needs_value("network_idle")
+}
+
+test "key chords split modifiers from the key" {
+    let plain = try { parse_key_chord("Enter")? } catch { ActionError { code: _, message: _ } => KeyChord { key: "", modifiers: "" } }
+    assert plain.key == "Enter"
+    assert plain.modifiers == ""
+
+    let chord = try { parse_key_chord("Shift+Tab")? } catch { ActionError { code: _, message: _ } => KeyChord { key: "", modifiers: "" } }
+    assert chord.key == "Tab"
+    assert chord.modifiers == "Shift"
+
+    let multi = try { parse_key_chord("Control+Shift+ArrowLeft")? } catch { ActionError { code: _, message: _ } => KeyChord { key: "", modifiers: "" } }
+    assert multi.key == "ArrowLeft"
+    assert multi.modifiers == "Control+Shift"
+
+    let all_mods = try { parse_key_chord("Shift+Control+Option+Command+Space")? } catch { ActionError { code: _, message: _ } => KeyChord { key: "", modifiers: "" } }
+    assert all_mods.key == "Space"
+    assert all_mods.modifiers == "Shift+Control+Option+Command"
+}
+
+test "every whitelisted key parses bare" {
+    let keys: Vec<str> = ["Enter", "Tab", "Escape", "Space", "ArrowLeft", "ArrowRight", "ArrowUp", "ArrowDown"]
+    for i in 0..keys.len() {
+        assert valid_key(keys[i].clone())
+        let chord = try { parse_key_chord(keys[i].clone())? } catch { ActionError { code: _, message: _ } => KeyChord { key: "", modifiers: "" } }
+        assert chord.key == keys[i]
+        assert chord.modifiers == ""
+    }
+}
+
+test "unknown keys and modifiers fail with the allowlists" {
+    assert !valid_key("Return")
+    assert !valid_key("")
+    assert !valid_modifier("Meta")
+    assert !valid_modifier("shift")
+
+    let bad_key = match parse_key_chord("Return") { .Ok(_) => "", .Err(e) => e.message.clone() }
+    assert bad_key.contains("Return") && bad_key.contains("Enter") && bad_key.contains("ArrowDown")
+
+    let modifier_as_key = match parse_key_chord("Shift") { .Ok(_) => "", .Err(e) => e.message.clone() }
+    assert modifier_as_key.contains("Shift") && modifier_as_key.contains("Enter")
+
+    let bad_mod = match parse_key_chord("Meta+Enter") { .Ok(_) => "", .Err(e) => e.message.clone() }
+    assert bad_mod.contains("Meta") && bad_mod.contains("Control") && bad_mod.contains("Command")
+
+    let trailing = match parse_key_chord("Enter+") { .Ok(_) => "", .Err(e) => e.message.clone() }
+    assert trailing.contains("Enter") && trailing.contains("ArrowLeft")
+
+    let leading = match parse_key_chord("+Tab") { .Ok(_) => "", .Err(e) => e.message.clone() }
+    assert leading.contains("Shift") && leading.contains("Command")
+
+    let empty = match parse_key_chord("") { .Ok(_) => "", .Err(e) => e.message.clone() }
+    assert empty.contains("Enter") && empty.contains("ArrowRight")
+}
+
+test "upload names reject paths and traversal" {
+    assert upload_name_error("letter.txt").is_none()
+    assert upload_name_error("a..b.txt").is_some()
+    assert upload_name_error("").is_some()
+    assert upload_name_error("sub/file.txt").is_some()
+    assert upload_name_error("/etc/passwd").is_some()
+    assert upload_name_error("../secret").is_some()
+    assert upload_name_error("..").is_some()
+    assert upload_name_error("dir/").is_some()
+    let msg = upload_name_error("../secret") ?? ""
+    assert msg.contains("upload-root") && msg.contains("..")
+}

@@ -1,0 +1,184 @@
+namespace core
+
+struct Flight { id: u64, client: i32 }
+struct EngineState {
+    owned: EngineChild,
+    replies: Vec<(u64, str)>,
+    flights: Vec<Flight>,
+    next_id: u64,
+    dead: bool,
+    stop_clients: bool,
+    stop_reader: bool,
+    cancelled: Vec<u64>,
+}
+
+/// Per-worker handle. Only the broker reader consumes engine stdout.
+pub struct Engine {
+    state: std.sync.Shared<std.sync.Mutex<EngineState>>,
+    wake: std.sync.Shared<std.sync.Semaphore>,
+    pub client: i32,
+}
+
+pub fn Engine.start(program: str) -> Engine needs { std.sys.Process } fails { std.sys.IoError } {
+    let child = EngineChild.start(program)?
+    let state = EngineState { owned: child, replies: [], flights: [], next_id: 1, dead: false, stop_clients: false, stop_reader: false, cancelled: [] }
+    Engine { state: std.sync.Shared.new_mutex(move state), wake: std.sync.Shared.new(std.sync.Semaphore.new(0)), client: -1 }
+}
+pub fn Engine.share(e: Engine) -> Engine {
+    Engine { state: e.state.share(), wake: e.wake.share(), client: -1 }
+}
+pub fn Engine.stop(move e: Engine) needs { std.sys.Process } {
+    std.sync.Shared.release_mutex_with(move e.state) { move state => EngineChild.stop(move state.owned) }
+    std.sync.Shared.release(move e.wake)
+}
+
+/// Called immediately before dispatch: the one-request connection has no unread data.
+pub fn client_alive(fd: i32) -> bool needs { std.sys.Poll } {
+    if fd < 0 { return true }
+    provide { std.sys.Poll.Live } {
+        let opened: Option<std.sys.Poller> = try { .Some(std.sys.Poll.open()?) } catch { std.sys.IoError { .. } => .None }
+        let p = opened ?? { return false }
+        let registered = try { std.sys.Poll.register(mut p, fd, std.sys.Token { raw: 1 }, std.sys.Interest.of(.Readable))?; true } catch { std.sys.IoError { .. } => false }
+        let events = Vec.with_capacity(2)
+        let ready = if registered { try { std.sys.Poll.wait(mut p, mut events, .Some(0))? } catch { std.sys.IoError { .. } => 1 } } else { 1 }
+        std.sys.Poll.close(mut p) ?? ()
+        ready == 0
+    }
+}
+
+/// Pure dispatch decisions remain separate from mutex and transport mechanics.
+pub enum DispatchDecision { Send, Queue, Drop }
+@derive(Copy)
+pub enum TabPhase { Missing, Opening, Ready, Closing }
+pub fn queue_can_select(phase: TabPhase) -> bool { phase is .Ready }
+pub fn queue_accepts(phase: TabPhase) -> bool { phase is .Ready || phase is .Opening }
+test "tab reservation phases reject half selection and commands after close" {
+    assert queue_accepts(.Opening)
+    assert !queue_can_select(.Opening)
+    assert queue_can_select(.Ready)
+    assert !queue_accepts(.Closing)
+    assert !queue_can_select(.Closing)
+    assert !queue_accepts(.Missing)
+}
+pub fn queue_dispatch(alive: bool, stopping: bool, in_flight: u64) -> DispatchDecision {
+    if !alive || stopping { .Drop } else if in_flight >= 32 { .Queue } else { .Send }
+}
+pub fn queue_target(requested: str, active_at_arrival: str) -> str {
+    if requested.len() > 0 { requested.clone() } else { active_at_arrival.clone() }
+}
+test "queue binds target on arrival and drops disconnected clients before slots" {
+    assert queue_target("", "a") == "a"
+    assert queue_target("b", "a") == "b"
+    assert queue_dispatch(false, false, 32) is .Drop
+    assert queue_dispatch(true, true, 0) is .Drop
+    assert queue_dispatch(true, false, 32) is .Queue
+    assert queue_dispatch(true, false, 31) is .Send
+}
+
+fn engine_cancel(e: Engine, id: u64) needs { std.sys.Process } {
+    std.sync.Shared.with_mutex(e.state) { mut state =>
+        if !state.dead && !state.cancelled.contains(id) {
+            let text = "{\"v\":2,\"cancel\":"
+            text.push_u64(id); text.push("}\n")
+            try { std.sys.IoChild.write_all(mut state.owned.child, std.bytes.of_str(text).view_of())? } catch { std.sys.IoError { .. } => state.dead = true }
+            state.cancelled.push(id)
+        }
+    }
+}
+pub fn Engine.cancel_clients(e: Engine) needs { std.sys.Process } {
+    let ids = std.sync.Shared.with_mutex(e.state) { mut state =>
+        state.stop_clients = true
+        let ids: Vec<u64> = []
+        for flight in state.flights { if flight.client >= 0 { ids.push(flight.id) } }
+        ids
+    }
+    for id in ids { engine_cancel(e, id) }
+    e.wake.with { sem => sem.release(1) }
+}
+pub fn Engine.finish_reader(e: Engine) {
+    std.sync.Shared.with_mutex(e.state) { mut state => state.stop_reader = true }
+    e.wake.with { sem => sem.release(1) }
+}
+pub fn Engine.dead(e: Engine) -> bool {
+    std.sync.Shared.with_mutex(e.state) { mut state => state.dead }
+}
+pub fn Engine.stopping(e: Engine) -> bool {
+    std.sync.Shared.with_mutex(e.state) { mut state => state.stop_clients || state.dead }
+}
+
+pub fn Engine.call(mut e: Engine, tool: str, arguments_json: str, wait_budget_ms: u64) -> CallResult needs { std.sys.Process, std.sys.Clock, std.sys.Poll } {
+    std.sys.Process.ignore_sigpipe()
+    let deadline = deadline_ns(std.sys.Clock.now(), wait_budget_ms)
+    let id: u64 = 0
+    loop {
+        let sent = std.sync.Shared.with_mutex(e.state) { mut state =>
+            let stopping = state.dead || (state.stop_clients && e.client >= 0)
+            match queue_dispatch(client_alive(e.client), stopping, state.flights.len()) {
+                .Drop => (0u64, true),
+                .Queue => (0u64, false),
+                .Send => {
+                    let id = state.next_id
+                    state.next_id += 1
+                    let envelope = build_envelope(id, tool.clone(), arguments_json.clone())
+                    let wrote = try { std.sys.IoChild.write_all(mut state.owned.child, std.bytes.of_str(envelope).view_of())?; true } catch { std.sys.IoError { .. } => false }
+                    if wrote { state.flights.push(Flight { id, client: e.client }); (id, false) } else { state.dead = true; (0u64, true) }
+                },
+            }
+        }
+        if sent.0 > 0 { id = sent.0; break }
+        if sent.1 { return if e.dead() { .Dead } else { .TimedOut } }
+        if deadline_passed(deadline, std.sys.Clock.now()) { return .TimedOut }
+        std.sys.Clock.sleep(std.time.millis(1))
+    }
+    e.wake.with { sem => sem.release(1) }
+    loop {
+        let answer = std.sync.Shared.with_mutex(e.state) { mut state =>
+            let found = "".clone()
+            let kept: Vec<(u64, str)> = []
+            for pair in state.replies { if pair.0 == id { found = pair.1.clone() } else { kept.push(pair.clone()) } }
+            state.replies = kept
+            (found, state.dead, state.stop_clients && e.client >= 0)
+        }
+        if answer.0.len() > 0 { return .Got { reply: parse_engine_reply(answer.0) } }
+        if answer.1 { return .Dead }
+        if answer.2 || !client_alive(e.client) || deadline_passed(deadline, std.sys.Clock.now()) { engine_cancel(e, id); return .TimedOut }
+        std.sys.Clock.sleep(std.time.millis(1))
+    }
+}
+
+pub fn Engine.read(e: Engine) needs { std.sys.Process, std.sys.Clock, std.sys.Poll } {
+    loop {
+        let empty = std.sync.Shared.with_mutex(e.state) { mut state => state.flights.len() == 0 }
+        if empty { e.wake.with { sem => sem.acquire(1) } }
+        let stopped = std.sync.Shared.with_mutex(e.state) { mut state =>
+            if state.stop_reader || state.dead { true } else {
+                let _ = read_once(mut state.owned.child, mut state.owned.inbox, 1_000_000)
+                loop {
+                    match state.owned.take_line() {
+                        .None => break,
+                        .Some(line) => {
+                            let incoming = parse_incoming_id(line.clone()) ?? .None
+                            if incoming is .Some(id) {
+                                state.replies.push((id, line))
+                                let kept: Vec<Flight> = []
+                                for flight in state.flights { if flight.id != id { kept.push(flight.clone()) } }
+                                state.flights = kept
+                            }
+                        },
+                    }
+                }
+                let gone = try { state.owned.child.try_wait()?.is_some() } catch { std.sys.IoError { .. } => true }
+                if gone { state.dead = true }
+                gone
+            }
+        }
+        if stopped { return }
+        let lost = std.sync.Shared.with_mutex(e.state) { mut state =>
+            let ids: Vec<u64> = []
+            for flight in state.flights { if flight.client >= 0 && !client_alive(flight.client) { ids.push(flight.id) } }
+            ids
+        }
+        for id in lost { engine_cancel(e, id) }
+        std.sys.Clock.sleep(std.time.millis(1))
+    }
+}

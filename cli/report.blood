@@ -1,0 +1,255 @@
+namespace bkit
+
+/// Records only observations actually shown to the agent.
+pub fn report_observe(mut s: Session, tab: str, rows: Vec<core.PageRow>, document: str, url: str, truncated: bool) {
+    let errors: u64 = 0
+    let known_url = url.clone()
+    let title = "".clone()
+    for i in 0..s.report_seen.len() {
+        if s.report_seen[i].tab == tab && s.report_seen[i].document == document {
+            errors = s.report_seen[i].errors
+            title = s.report_seen[i].title.clone()
+            if known_url.len() == 0 { known_url = s.report_seen[i].url.clone() }
+        }
+    }
+    report_store(mut s, core.ReportSeen { tab: tab.clone(), document: document.clone(), url: known_url, title, rows: rows.clone(), errors, complete: !truncated })
+}
+
+/// A selective find only changes the rows actually printed, keeping unseen prior rows.
+pub fn report_observe_partial(mut s: Session, tab: str, rows: Vec<core.PageRow>, document: str, url: str) {
+    let seen = core.report_empty(tab.clone())
+    seen.document = document.clone()
+    seen.url = url.clone()
+    seen.complete = true
+    for i in 0..s.report_seen.len() {
+        if s.report_seen[i].tab == tab && s.report_seen[i].document == document { seen = s.report_seen[i].clone() }
+    }
+    for i in 0..rows.len() {
+        let found = false
+        for j in 0..seen.rows.len() {
+            if seen.rows[j].element.native == rows[i].element.native { seen.rows[j] = rows[i].clone(); found = true; break }
+        }
+        if !found { seen.rows.push(rows[i].clone()) }
+    }
+    report_store(mut s, seen)
+}
+
+fn report_store(mut s: Session, seen: core.ReportSeen) {
+    for i in 0..s.report_seen.len() {
+        if s.report_seen[i].tab == seen.tab { s.report_seen[i] = seen.clone(); return }
+    }
+    s.report_seen.push(seen.clone())
+}
+
+fn report_left(deadline: u64) -> u64 needs { std.sys.Clock } {
+    if deadline == 0 { return 2000 }
+    let now = std.sys.Clock.now()
+    if now >= deadline { return 0 }
+    (deadline - now) / 1_000_000
+}
+
+fn report_call(mut s: Session, tool: str, pairs: Vec<(str, str)>, deadline: u64) -> core.Reply needs { std.sys.Poll, std.sys.Process, std.sys.Clock } {
+    let left = report_left(deadline)
+    if left == 0 { return core.Reply { ok: false, code: "timeout", message: "Report budget exhausted", data: "{}", effect: "none", next: "", joined: false, tabs: -1, report: "" } }
+    match core.Engine.call(mut s.engine, tool, obj(pairs), left) {
+        .Got { reply } => reply,
+        .TimedOut => core.Reply { ok: false, code: "timeout", message: "Report budget exhausted", data: "{}", effect: "none", next: "", joined: false, tabs: -1, report: "" },
+        .Dead => { s.engine_dead = true; core.Reply { ok: false, code: "engine_unavailable", message: "Engine process exited", data: "{}", effect: "unknown", next: "", joined: false, tabs: -1, report: "" } },
+    }
+}
+
+fn report_read(mut s: Session, tab: str, deadline: u64) -> core.ReportSeen needs { std.sys.Poll, std.sys.Process, std.sys.Clock } {
+    let seen = core.report_empty(tab.clone())
+    let left = report_left(deadline)
+    if left < 10 { return seen }
+    let pairs: Vec<(str, str)> = []
+    put_str(mut pairs, "tabId", tab.clone())
+    let status = report_call(mut s, "preview_status", pairs, deadline)
+    if status.ok {
+        remember_url(mut s, status.data.clone())
+        let url = required_json_text(status.data.clone(), "url")
+        let title = required_json_text(status.data.clone(), "title")
+        match url {
+            .Some(value) => seen.url = value,
+            .None => { seen.complete = false; return seen },
+        }
+        match title {
+            .Some(value) => seen.title = value,
+            .None => { seen.complete = false; return seen },
+        }
+    }
+    if report_left(deadline) < 10 { return seen }
+    let sp: Vec<(str, str)> = []
+    put_str(mut sp, "tabId", tab.clone())
+    sp.push(("maxNodes".clone(), "5000".clone()))
+    let snap = report_call(mut s, "scene_query", sp, deadline)
+    if !snap.ok { return seen }
+    let parsed: Option<Vec<core.PageRow>> = try { .Some(core.page_rows(snap.data.clone())?) } catch { std.json.Bad { .. } => .None }
+    match parsed { .Some(rows) => seen.rows = rows, .None => return seen }
+    seen.complete = !(try { std.json.Cursor.new(std.bytes.of_str(snap.data.clone()).view_of()).bool_or("truncated", true)? } catch { std.json.Bad { .. } => true })
+    seen.document = required_json_text(snap.data.clone(), "documentId") ?? { seen.complete = false; return seen }
+    if !status.ok { seen.complete = false; return seen }
+    let cp: Vec<(str, str)> = []
+    put_str(mut cp, "tabId", tab.clone())
+    if report_left(deadline) < 10 { seen.complete = false; return seen }
+    let console = report_call(mut s, "preview_trace", cp, deadline)
+    if !console.ok { seen.complete = false; return seen }
+    let counted: Option<u64> = try {
+        let c = std.json.Cursor.new(std.bytes.of_str(console.data.clone()).view_of())
+        let n: u64 = 0
+        let valid = false
+        if c.get_field("consoleEntries")? is .Some(arr) {
+            valid = true
+            loop {
+                match arr.next_elem()? {
+                    .None => break,
+                    .Some(row) => { if row.str_or("level", "")? == "error" { n += 1 } },
+                }
+            }
+        }
+        if valid { .Some(n) } else { .None }
+    } catch { std.json.Bad { .. } => .None }
+    match counted { .Some(n) => seen.errors = n, .None => seen.complete = false }
+    seen
+}
+
+pub fn capture_before(mut s: Session, tab: str, budget: u64) -> core.ReportBefore needs { std.sys.Poll, std.sys.Process, std.sys.Clock } {
+    let current = report_read(mut s, tab.clone(), budget)
+    let seen = current.clone()
+    for i in 0..s.report_seen.len() {
+        if s.report_seen[i].tab == tab { seen = s.report_seen[i].clone() }
+    }
+    let baseline = core.report_baseline(seen, current)
+    core.ReportBefore { ok: current.complete && baseline.complete, seen: baseline, current }
+}
+
+/// Input actions always expose the target row, even when its semantic diff is empty.
+pub fn report_target(mut s: Session, req: core.Request, tab: str, arguments: Vec<(str, str)>, deadline: u64) -> str needs { std.sys.Poll, std.sys.Process, std.sys.Clock } {
+    if req.op != "fill" && req.op != "type" && req.op != "select" && req.op != "check" && req.op != "uncheck" { return "".clone() }
+    if req.op == "type" && req.arg.len() == 0 { return "".clone() }
+    let locator = "".clone()
+    let role = "".clone()
+    let name = "".clone()
+    for pair in arguments {
+        if pair.0 == "locator" {
+            let parsed: Option<str> = try { .Some(std.json.Cursor.new(std.bytes.of_str(pair.1.clone()).view_of()).as_str()?.clone()) } catch { std.json.Bad { .. } => .None }
+            locator = parsed ?? { return "target: unknown (malformed locator)".clone() }
+        }
+        if pair.0 == "target" { role = json_string_field(pair.1.clone(), "role"); name = json_string_field(pair.1.clone(), "name") }
+    }
+    if locator.len() == 0 && role.len() == 0 { locator = ":focus" }
+    let line = "target: "
+    if report_left(deadline) < 10 { line.push("unknown (report budget exhausted)"); return line }
+    let sp: Vec<(str, str)> = []
+    put_str(mut sp, "tabId", tab.clone())
+    put_str(mut sp, "within", locator.clone())
+    sp.push(("maxNodes".clone(), "5000".clone()))
+    let snap = report_call(mut s, "scene_query", sp, deadline)
+    if !snap.ok { line.push("unknown (target unavailable)"); return line }
+    let rows = core.page_rows(snap.data.clone()) ?? { line.push("unknown (malformed engine scene)"); return line }
+    let found: u64 = rows.len()
+    for i in 0..rows.len() {
+        if role.len() == 0 || (rows[i].element.role == role && rows[i].element.name == name) { found = i; break }
+    }
+    if found == rows.len() { line.push("unknown (target no longer present)"); return line }
+    let label = if core.looks_like_ref(req.arg.clone()) { req.arg.clone() } else { "".clone() }
+    line.push(core.page_line(rows[found], label).trim())
+    if req.secret { line.push(" [value withheld]"); return line }
+    if req.op == "check" || req.op == "uncheck" {
+        line.push(if rows[found].mixed { " checked: mixed" } else if rows[found].checked { " checked: true" } else { " checked: false" })
+        return line
+    }
+    let by_ref = locator.starts_with("scene-node=") || role.len() > 0
+    if by_ref && !s.evaluate_locator { line.push(" value: unavailable (engine lacks locator reads)"); return line }
+    let vp: Vec<(str, str)> = []
+    put_str(mut vp, "tabId", tab)
+    let expression = "(() => { const el = "
+    if by_ref {
+        let native_locator = "scene-node="
+        native_locator.push(rows[found].element.native.clone())
+        put_str(mut vp, "locator", native_locator)
+        expression.push("this")
+    } else {
+        expression.push("document.querySelector(")
+        expression.push(q(locator))
+        expression.push(")")
+    }
+    expression.push("; if (!el) return {}; if (el.tagName === 'INPUT' && el.type === ('pass' + 'word')) return {secret:true}; return el.matches('input,textarea,select') ? {text:String(el.value)} : {}; })()")
+    put_str(mut vp, "expression", expression)
+    let value = report_call(mut s, "preview_evaluate", vp, deadline)
+    if !value.ok { line.push(" value: unavailable"); return line }
+    let payload = json_raw_field(value.data.clone(), "value")
+    let secret: Option<bool> = try { .Some(std.json.Cursor.new(std.bytes.of_str(payload.clone()).view_of()).bool_or("secret", false)?) } catch { std.json.Bad { .. } => .None }
+    let secret = secret ?? { line.push(" value: unknown (malformed engine reply)"); return line }
+    if secret { line.push(" [value withheld]"); return line }
+    let text = json_raw_field(payload, "text")
+    if text.len() > 0 { line.push(" value: "); line.push(text) } else { line.push(" value: unavailable") }
+    line
+}
+
+/// Reporting is best effort and returns data only: it cannot change the action's exit code.
+pub fn settle_after(mut s: Session, tab: str, before: core.ReportBefore, action: str, budget: u64) -> str needs { std.sys.Poll, std.sys.Process, std.sys.Clock } {
+    let lines: Vec<str> = []
+    if action.len() > 0 { lines.push(action.clone()) }
+    let start = std.sys.Clock.now()
+    let cap = start + 2_000_000_000
+    // Leave room for the already-successful action reply to reach the client.
+    let return_by = if budget > 20_000_000 { budget - 20_000_000 } else { budget }
+    let deadline = if budget == 0 || cap < return_by { cap } else { return_by }
+    let last = before.current.clone()
+    let after = last.clone()
+    let quiet = start
+    let observed_change = false
+    let ok = before.ok
+    loop {
+        if report_left(deadline) < 10 { if deadline != cap { ok = false }; break }
+        after = report_read(mut s, tab.clone(), deadline)
+        if !after.complete { ok = false; break }
+        let now = std.sys.Clock.now()
+        if !core.report_same(last, after) {
+            observed_change = true
+            quiet = now
+        }
+        last = after.clone()
+        if observed_change && core.elapsed_ms(quiet, now) >= 150 { break }
+        if !observed_change && core.elapsed_ms(start, now) >= 500 { break }
+        let remaining = report_left(deadline)
+        if remaining <= 25 { if deadline != cap { ok = false }; break }
+        std.sys.Clock.sleep(std.time.millis(25))
+    }
+    if !ok {
+        let url = if after.url.len() > 0 { after.url.clone() } else { before.current.url.clone() }
+        return core.report_unknown(lines, url)
+    }
+    let els: Vec<core.Element> = []
+    for i in 0..after.rows.len() {
+        if after.rows[i].interactive && core.page_visible(after.rows, i, false) { els.push(after.rows[i].element.clone()) }
+    }
+    s.refs.observe_document(tab.clone(), after.document.clone())
+    let assigned = s.refs.assign(tab.clone(), els)
+    let labels: Vec<str> = []
+    let at: u64 = 0
+    for i in 0..after.rows.len() {
+        if after.rows[i].interactive && core.page_visible(after.rows, i, false) { labels.push(assigned[at].clone()); at += 1 } else { labels.push("".clone()) }
+    }
+    let url_line = "url: "
+    url_line.push(quote_page(after.url.clone()))
+    if before.seen.url == after.url { url_line.push(" (unchanged)") }
+    lines.push(url_line)
+    let title_line = "title: "
+    title_line.push(quote_page(after.title.clone()))
+    lines.push(title_line)
+    let changes = core.report_changes(before.seen, after, labels)
+    for i in 0..changes.len() { lines.push(changes[i].clone()) }
+    let changed = !core.report_same(before.seen, after)
+    if !changed { lines.push("no change within 500 ms".clone()) }
+    let errors = if after.errors >= before.seen.errors { after.errors - before.seen.errors } else { after.errors }
+    if errors > 0 {
+        let line = "console: "
+        line.push_u64(errors)
+        line.push(if errors == 1 { " new error" } else { " new errors" })
+        lines.push(line)
+    }
+    report_store(mut s, after)
+    core.report_json(lines, after.url.clone(), .Some(changed), errors)
+}

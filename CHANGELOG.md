@@ -1,0 +1,61 @@
+# Changelog
+
+All notable changes to this project are documented in this file.
+
+The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
+and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html)
+once it reaches 1.0. While alpha, minor versions may change the command contract.
+
+## [0.1.0] - 2026-12-30
+
+Initial public alpha release of the bkit CLI, packaged as an open-source repository.
+
+### Added
+
+- **Session daemon CLI** written in Blood 0.0.19 on top of the Dormer engine
+  (WebKit on macOS 14+ Apple Silicon). `bkit open` starts a daemon holding one
+  `dormer session` process; later commands talk to it over a Unix socket.
+- **Stable element refs**: `snapshot` prints page text and interactive elements with
+  `eN role "name"` refs; refs go stale on navigation or DOM replacement and are
+  rejected with `stale_ref` (exit 6) before any action is sent.
+- **Inspection commands**: `snapshot`, `read`, `find`, `eval`, `screenshot`,
+  `console`, `requests`, `request`, `response-body`, `wait`, `status`.
+- **Action commands**: `click`, `dblclick`, `hover`, `right-click`, `type`, `fill`,
+  `check`, `uncheck`, `press`, `select`, `scroll`, `upload`, `drag`, plus dialog
+  handling (`open --hold-dialogs`, `dialog-accept`, `dialog-dismiss`).
+- **Navigation and tabs**: `goto`, `back`/`go-back`, `forward`/`go-forward`,
+  `reload`, `resize`, `tabs`, `tab-new`, `tab-select`, `tab-close`, `close`,
+  `--tab NAME`, and parallel work across tabs.
+- **Downloads and state**: `downloads`, `wait download`, `state-save`, `state-load`,
+  `open --persistent`, `open --download-dir`, `tab-new --isolated`.
+- **E2E evidence**: `video-start`/`video-stop` (MP4 H.264 with `.timeline.jsonl`),
+  `mark`, `pointer`, `trace-start`/`trace-stop` (timeline, per-step PNGs, console,
+  requests), and a Swift frame decoder (`tests/video_positions.swift`).
+- **Network mocks**: `route`, `route-list`, `unroute` for fetch/XHR with `[mock]`
+  provenance in requests, timeline and runner output.
+- **Script and test runner**: `bkit run FILE` and `bkit test PATH... [--workers N]
+  [--report DIR]` with `expect text|selector|url`, JUnit XML, `results.json`, and
+  failure artifacts.
+- **Agent ergonomics**: default action change reports, `--json`/`--raw` unbounded
+  output, `--timeout`, project-derived session names, strict flag validation, and
+  `skills/bkit/SKILL.md`.
+- **Documentation**: English README, command reference, architecture, engine guide,
+  design decision overview, benchmarks, ADR/spec records (Indonesian), glossary.
+- **Community files and CI**: contributing guide, Contributor Covenant 2.1, security
+  policy, issue templates, pull request template, GitHub Actions CI on macOS 15
+  (Apple Silicon), and MIT license.
+- **Benchmark harness**: `benchmarks/bench.py` comparing bkit with `playwright-cli`,
+  `agent-browser` and `chrome-devtools-axi` on a local HTTP fixture.
+
+### Known limitations
+
+- WebKit only, macOS 14+ Apple Silicon only, with an active GUI login session.
+- No Chromium/Firefox multi-browser support and no Playwright `run-code` API.
+- `data:` URLs are rejected by the engine; fixtures must be served over loopback HTTP.
+- `type`/`fill` use DOM events (`isTrusted === false`).
+- `read REF` requires the local Dormer fork; the pinned engine returns
+  `unsupported_backend`.
+- Several extended capabilities (full keyboard, PDF, emulation, dialogs, trace,
+  video, mocks, state save/load) require the local Dormer fork.
+
+[0.1.0]: https://github.com/bangadam/bkit/releases/tag/v0.1.0

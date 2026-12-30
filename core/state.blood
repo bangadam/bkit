@@ -1,0 +1,162 @@
+namespace core
+
+/// Longest accepted session name.
+pub const MAX_SESSION_LEN: u64 = 64
+
+/// Longest Unix socket path accepted (macOS `sun_path` is 104 bytes; keep margin).
+pub const MAX_SOCKET_PATH_LEN: u64 = 100
+
+/// Session name used when no flag or env selects one.
+pub const DEFAULT_SESSION: str = "default"
+
+/// Whether `name` is a legal session name: 1..64 bytes of `[A-Za-z0-9._-]`, not `.` or `..`.
+pub fn valid_session_name(name: str) -> bool {
+    let n = name.len()
+    if n == 0 || n > MAX_SESSION_LEN {
+        return false
+    }
+    if name == "." || name == ".." {
+        return false
+    }
+    for i in 0..n {
+        let c = name.byte(i)
+        let ok = (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') || c == '.' || c == '_' || c == '-'
+        if !ok {
+            return false
+        }
+    }
+    true
+}
+
+fn trim_trailing_slashes(s: str) -> str {
+    let n = s.len()
+    while n > 1 && s.byte(n - 1) == '/' {
+        n -= 1
+    }
+    s[0..n].clone()
+}
+
+/// Resolves the state root: `$BKIT_STATE` (non-empty), else `$HOME/.local/state/bkit`, else `/tmp/bkit-state`.
+pub fn resolve_state_root(state: Option<str>, home: Option<str>) -> str {
+    if state is .Some(s) {
+        if s.len() > 0 {
+            return trim_trailing_slashes(s)
+        }
+    }
+    if home is .Some(h) {
+        if h.len() > 0 {
+            let base = trim_trailing_slashes(h)
+            base.push("/.local/state/bkit")
+            return base
+        }
+    }
+    "/tmp/bkit-state"
+}
+
+/// `<root>/sessions/<name>`.
+pub fn session_dir(root: str, name: str) -> str {
+    let out = root.clone()
+    out.push("/sessions/")
+    out.push(name)
+    out
+}
+
+/// Unix socket path for a session.
+pub fn socket_path(root: str, name: str) -> str {
+    let out = session_dir(root, name)
+    out.push("/sock")
+    out
+}
+
+/// Lock file guarding daemon startup for a session.
+pub fn lock_path(root: str, name: str) -> str {
+    let out = session_dir(root, name)
+    out.push("/lock")
+    out
+}
+
+/// PID file written by the session daemon.
+pub fn pid_path(root: str, name: str) -> str {
+    let out = session_dir(root, name)
+    out.push("/pid")
+    out
+}
+
+/// Log file capturing the daemon's stdout and stderr.
+pub fn log_path(root: str, name: str) -> str {
+    let out = session_dir(root, name)
+    out.push("/daemon.log")
+    out
+}
+
+/// Whether the session socket path exceeds the platform limit.
+pub fn socket_too_long(root: str, name: str) -> bool {
+    socket_path(root, name).len() > MAX_SOCKET_PATH_LEN
+}
+
+/// Resolves a user-supplied output path against `cwd` when relative; absolute paths are kept
+/// (normalized lexically). The engine's `preview_capture` requires an absolute output path.
+pub fn resolve_output_path(cwd: str, path: str) -> str {
+    if std.path.is_abs(path.clone()) {
+        return std.path.normalize(path)
+    }
+    std.path.normalize(std.path.join(cwd.clone(), path))
+}
+
+test "session names valid" {
+    assert valid_session_name("default")
+    assert valid_session_name("e2e-1.a_b")
+    assert valid_session_name("A")
+    assert valid_session_name(".hidden")
+}
+
+test "session names invalid" {
+    assert !valid_session_name("")
+    assert !valid_session_name(".")
+    assert !valid_session_name("..")
+    assert !valid_session_name("a/b")
+    assert !valid_session_name("a b")
+    assert !valid_session_name("a\tb")
+    let long = "a"
+    while long.len() < 65 { long.push("a") }
+    assert !valid_session_name(long)
+    let max = "a"
+    while max.len() < 64 { max.push("a") }
+    assert valid_session_name(max)
+}
+
+test "state root resolution" {
+    assert resolve_state_root(.Some("/tmp/custom"), .Some("/Users/me")) == "/tmp/custom"
+    assert resolve_state_root(.Some("/tmp/custom/"), .Some("/Users/me")) == "/tmp/custom"
+    assert resolve_state_root(.None, .Some("/Users/me")) == "/Users/me/.local/state/bkit"
+    assert resolve_state_root(.None, .Some("/Users/me/")) == "/Users/me/.local/state/bkit"
+    assert resolve_state_root(.None, .None) == "/tmp/bkit-state"
+}
+
+test "paths join under the session dir" {
+    let root = "/tmp/state"
+    assert session_dir(root, "s1") == "/tmp/state/sessions/s1"
+    assert socket_path(root, "s1") == "/tmp/state/sessions/s1/sock"
+    assert lock_path(root, "s1") == "/tmp/state/sessions/s1/lock"
+    assert pid_path(root, "s1") == "/tmp/state/sessions/s1/pid"
+    assert log_path(root, "s1") == "/tmp/state/sessions/s1/daemon.log"
+}
+
+test "socket path length limit is 100 bytes" {
+    let root = ""
+    root.push("/")
+    while root.len() < 78 { root.push("a") }
+    assert root.len() + "/sessions/default/sock".len() == 100
+    assert !socket_too_long(root, "default")
+    root.push("a")
+    assert root.len() + "/sessions/default/sock".len() == 101
+    assert socket_too_long(root, "default")
+}
+
+test "output paths resolve against cwd unless already absolute" {
+    assert resolve_output_path("/tmp/work", "shot.png") == "/tmp/work/shot.png"
+    assert resolve_output_path("/tmp/work", "./shots/../shot.png") == "/tmp/work/shot.png"
+    assert resolve_output_path("/tmp/work", "shots/a.png") == "/tmp/work/shots/a.png"
+    assert resolve_output_path("/tmp/work", "/var/tmp/a.png") == "/var/tmp/a.png"
+    assert resolve_output_path("/tmp/work", "/var/tmp/../tmp/a.png") == "/var/tmp/a.png"
+}

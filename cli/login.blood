@@ -1,0 +1,146 @@
+namespace bkit
+
+fn login_reply(ok: bool, code: str, message: str, data: str) -> core.Reply {
+    core.Reply { ok, code: code.clone(), message: message.clone(), data: data.clone(), effect: "none", next: "", joined: false, tabs: -1, report: "" }
+}
+
+pub fn login_record_origin(mut store: SessionStore, url: str) {
+    let origin = core.login_origin(url)
+    if origin.len() > 0 && !store.origins.contains(origin) { store.origins.push(origin) }
+}
+
+fn login_supported(store: SessionStore) -> bool { store.login_supported }
+
+fn login_call(mut engine: core.Engine, tool: str, args: str, budget: u64) -> core.Reply needs { std.sys.Poll, std.sys.Process, std.sys.Clock } {
+    match engine.call(tool, args, budget) {
+        .Got { reply } => {
+            // Engine diagnostics may include source data; never forward them for login operations.
+            if !reply.ok {
+                let failed = login_reply(false, reply.code, "Browser state operation failed; browser state may be partially changed; no storage values are shown", "{}")
+                failed.effect = "unknown"
+                return failed
+            }
+            reply
+        },
+        .Dead => {
+            let failed = login_reply(false, "engine_unavailable", "Engine stopped during browser state operation; state may be partially changed", "{}")
+            failed.effect = "unknown"
+            failed
+        },
+        .TimedOut => {
+            let failed = login_reply(false, "timeout", "Browser state operation timed out; state may be partially changed", "{}")
+            failed.effect = "unknown"
+            failed
+        },
+    }
+}
+
+fn login_summary(file: str, origins: Vec<str>) -> str {
+    let out = "{\"file\":"
+    out.push(core.login_quote(file))
+    out.push(",\"origins\":")
+    out.push(core.login_origins_json(origins))
+    out.push("}")
+    out
+}
+
+pub fn login_save(mut engine: core.Engine, mut store: SessionStore, tab: str, req: core.Request) -> core.Reply needs { std.sys.Poll, std.sys.Fs, std.sys.Process, std.sys.Clock } {
+    if !login_supported(store) { return login_reply(false, "unsupported_backend", "state-save requires preview_cookies allowAny and preview_storage entries in the engine schema", "{}") }
+    let file = req.path.clone()
+    let exists: bool = try { std.sys.Fs.exists(file.clone())? } catch { std.sys.IoError { .. } => true }
+    if exists { return login_reply(false, "operation_failed", "State file already exists; refusing to overwrite", "{}") }
+    let prefix = "{\"tabId\":"
+    prefix.push(core.login_quote(tab))
+    let args = prefix.clone()
+    args.push(",\"allowAny\":true}")
+    let cookies = login_call(mut engine, "preview_cookies", args, req.timeout_ms)
+    if !cookies.ok { return cookies }
+    let document = "{\"format\":\"bkit-state-1\",\"cookies\":"
+    let assembled: bool = try {
+        let c = std.json.Cursor.new(std.bytes.of_str(cookies.data).view_of())
+        document.push(core.login_raw(c.get_field("cookies")? ?? { return login_reply(false, "malformed_reply", "Engine returned invalid cookie data", "{}") }))
+        document.push(",\"origins\":[")
+        for i in 0..store.origins.len() {
+            let origin = store.origins[i].clone()
+            let args = prefix.clone()
+            args.push(",\"origin\":")
+            args.push(core.login_quote(origin.clone()))
+            args.push("}")
+            let storage = login_call(mut engine, "preview_storage", args, req.timeout_ms)
+            if !storage.ok { return storage }
+            let parsed = std.json.Cursor.new(std.bytes.of_str(storage.data).view_of())
+            let entries = parsed.get_field("entries")? ?? { return login_reply(false, "malformed_reply", "Engine returned invalid storage data", "{}") }
+            if i > 0 { document.push(",") }
+            document.push("{\"origin\":")
+            document.push(core.login_quote(origin))
+            document.push(",\"localStorage\":")
+            document.push(core.login_raw(entries))
+            document.push("}")
+        }
+        document.push("]}")
+        true
+    } catch { std.json.Bad { .. } => false }
+    if !assembled || !core.login_valid_state(document.clone()) { return login_reply(false, "malformed_reply", "Engine returned invalid browser state", "{}") }
+    let wrote: bool = try {
+        let fd = std.sys.Fs.open_mode_os(std.path.OsPath.from_str(file.clone()), .CreateNew, 384)?
+        let good: bool = try { std.sys.Fs.write_all(fd, std.bytes.of_str(document).view_of())?; true } catch { std.sys.IoError { .. } => false }
+        std.sys.Fs.close_quiet(move fd)
+        if !good { try { std.sys.Fs.remove(file.clone())? } catch { std.sys.IoError { .. } => () } }
+        good
+    } catch { std.sys.IoError { .. } => false }
+    if !wrote { return login_reply(false, "operation_failed", "Cannot create private state file; existing files are never overwritten", "{}") }
+    login_reply(true, "", "", login_summary(file, store.origins.clone()))
+}
+
+pub fn login_load(mut engine: core.Engine, mut store: SessionStore, tab: str, req: core.Request) -> core.Reply needs { std.sys.Poll, std.sys.Fs, std.sys.Process, std.sys.Clock } {
+    let regular: bool = try { std.sys.Fs.stat(req.path.clone())?.kind is .File } catch { std.sys.IoError { .. } => false }
+    if !regular { return login_reply(false, "operation_failed", "State input must be a readable regular file; nothing was changed", "{}") }
+    let mode: u16 = try {
+        let info = std.sys.Fs.stat(req.path.clone())?
+        info.mode
+    } catch { std.sys.IoError { .. } => 0u16 }
+    if (mode & 0o077) != 0 { return login_reply(false, "usage", "State file must be private (mode 0600); nothing was changed", "{}") }
+    let text: str = try { std.sys.Fs.read_text(req.path.clone())? } catch {
+        std.sys.IoError { .. } => { return login_reply(false, "operation_failed", "Cannot read state file", "{}") },
+        std.Malformed { .. } => { return login_reply(false, "usage", "Unknown or damaged state file; nothing was changed", "{}") },
+    }
+    if !core.login_valid_state(text.clone()) { return login_reply(false, "usage", "Unknown or damaged state file; nothing was changed", "{}") }
+    if !login_supported(store) { return login_reply(false, "unsupported_backend", "state-load requires preview_set_cookies allowAny and preview_storage entries in the engine schema", "{}") }
+    let prefix = "{\"tabId\":"
+    prefix.push(core.login_quote(tab))
+    try {
+        let c = std.json.Cursor.new(std.bytes.of_str(text).view_of())
+        // Check every origin's accessibility before writing cookies or localStorage.
+        let checks = c.get_field("origins")? ?? { return login_reply(false, "usage", "Invalid state file", "{}") }
+        while checks.next_elem()? is .Some(item) {
+            let args = prefix.clone()
+            args.push(",\"origin\":")
+            args.push(core.login_quote(item.str_or("origin", "")?))
+            args.push("}")
+            let checked = login_call(mut engine, "preview_storage", args, req.timeout_ms)
+            if !checked.ok { return checked }
+        }
+        let args = prefix.clone()
+        args.push(",\"allowAny\":true,\"cookies\":")
+        args.push(core.login_raw(c.get_field("cookies")? ?? { return login_reply(false, "usage", "Invalid state file", "{}") }))
+        args.push("}")
+        let written = login_call(mut engine, "preview_set_cookies", args, req.timeout_ms)
+        if !written.ok { return written }
+        let origins = c.get_field("origins")? ?? { return login_reply(false, "usage", "Invalid state file", "{}") }
+        let listed: Vec<str> = []
+        while origins.next_elem()? is .Some(item) {
+            let origin = item.str_or("origin", "")?
+            let args = prefix.clone()
+            args.push(",\"origin\":")
+            args.push(core.login_quote(origin.clone()))
+            args.push(",\"entries\":")
+            args.push(core.login_raw(item.get_field("localStorage")? ?? { return login_reply(false, "usage", "Invalid state file", "{}") }))
+            args.push("}")
+            let written = login_call(mut engine, "preview_storage", args, req.timeout_ms)
+            if !written.ok { return written }
+            login_record_origin(mut store, origin.clone())
+            listed.push(origin)
+        }
+        login_reply(true, "", "", login_summary(req.path, listed))
+    } catch { std.json.Bad { .. } => login_reply(false, "usage", "Unknown or damaged state file", "{}") }
+}

@@ -1,0 +1,213 @@
+namespace core
+
+/// Only semantic scene rows are retained; geometry never affects a report.
+pub struct ReportSeen {
+    pub tab: str,
+    pub document: str,
+    pub url: str,
+    pub title: str,
+    pub rows: Vec<PageRow>,
+    pub errors: u64,
+    pub complete: bool,
+}
+
+pub struct ReportBefore {
+    pub seen: ReportSeen,
+    pub current: ReportSeen,
+    pub ok: bool,
+}
+
+pub fn report_empty(tab: str) -> ReportSeen {
+    ReportSeen { tab: tab.clone(), document: "", url: "", title: "", rows: [], errors: 0, complete: false }
+}
+
+/// Scene snapshots omit status metadata; that omission is not a page change.
+pub fn report_baseline(seen: ReportSeen, current: ReportSeen) -> ReportSeen {
+    let out = seen.clone()
+    if out.url.len() == 0 { out.url = current.url.clone() }
+    if out.title.len() == 0 { out.title = current.title.clone() }
+    out
+}
+
+pub fn report_same_row(a: PageRow, b: PageRow) -> bool {
+    a.element.role == b.element.role && a.element.name == b.element.name && a.element.disabled == b.element.disabled && a.filled == b.filled && a.checked == b.checked && a.mixed == b.mixed
+}
+
+pub fn report_same(a: ReportSeen, b: ReportSeen) -> bool {
+    if a.document != b.document || a.url != b.url || a.title != b.title || a.errors != b.errors || a.rows.len() != b.rows.len() { return false }
+    for i in 0..a.rows.len() {
+        let found = false
+        for j in 0..b.rows.len() {
+            if a.rows[i].element.native == b.rows[j].element.native && report_same_row(a.rows[i], b.rows[j]) { found = true; break }
+        }
+        if !found { return false }
+    }
+    true
+}
+
+/// Render semantic additions, edits and removals against the last printed observation.
+pub fn report_changes(before: ReportSeen, after: ReportSeen, labels: Vec<str>) -> Vec<str> {
+    let lines: Vec<str> = []
+    if before.document != after.document {
+        let shown: u64 = 0
+        let total: u64 = 0
+        for i in 0..after.rows.len() {
+            if page_visible(after.rows, i, false) {
+                total += 1
+                if shown < 40 {
+                    lines.push(page_line(after.rows[i], labels[i].clone()))
+                    shown += 1
+                }
+            }
+        }
+        if total > shown || !after.complete {
+            let cut = "… "
+            cut.push_u64(total - shown)
+            cut.push(" more rows; use --within, find, or --all")
+            lines.push(cut)
+        }
+        return lines
+    }
+    for i in 0..after.rows.len() {
+        if !page_visible(after.rows, i, false) { continue }
+        let found = false
+        let same = false
+        for j in 0..before.rows.len() {
+            if before.rows[j].element.native == after.rows[i].element.native {
+                found = true
+                same = report_same_row(before.rows[j], after.rows[i]) && page_visible(before.rows, j, false)
+                break
+            }
+        }
+        if !same {
+            let line = if found { "~ ".clone() } else { "+ ".clone() }
+            line.push(page_line(after.rows[i], labels[i].clone()))
+            lines.push(line)
+        }
+    }
+    for i in 0..before.rows.len() {
+        if !page_visible(before.rows, i, false) { continue }
+        let found = false
+        for j in 0..after.rows.len() {
+            if before.rows[i].element.native == after.rows[j].element.native && page_visible(after.rows, j, false) { found = true; break }
+        }
+        if !found {
+            let line = "- "
+            line.push(page_line(before.rows[i], "").trim())
+            lines.push(line)
+        }
+    }
+    lines
+}
+
+/// A failed diff still retains independently observed URL metadata.
+pub fn report_unknown(lines: Vec<str>, url: str) -> str {
+    let out = lines.clone()
+    if url.len() > 0 {
+        let line = "url: \""
+        line.push(display_name(url.clone()))
+        line.push("\"")
+        out.push(line)
+    }
+    out.push("changes: unknown".clone())
+    report_json(out, url, .None, 0)
+}
+
+/// Append the target state without changing the original diff result.
+pub fn report_with_target(report: str, target: str) -> str {
+    if target.len() == 0 { return report.clone() }
+    let result: Option<str> = try {
+        let c = std.json.Cursor.new(std.bytes.of_str(report).view_of())
+        let lines: Vec<str> = []
+        if c.get_field("lines")? is .Some(arr) {
+            loop { match arr.next_elem()? { .None => break, .Some(v) => lines.push(v.as_str()?.clone()) } }
+        }
+        lines.push(target.clone())
+        let changed: Option<bool> = match c.get_field("changed")? { .Some(v) => if v.kind()? is .Null { .None } else { .Some(v.as_bool()?) }, .None => .None }
+        .Some(report_json(lines, c.str_or("url", "")?, changed, c.u64_or("console_errors", 0)?))
+    } catch { std.json.Bad { .. } => .None }
+    result ?? report.clone()
+}
+
+test "unknown changes retain url and action and target state" {
+    let report = report_unknown(["filled e1".clone()], "http://example.test/path")
+    assert report.contains("url: ")
+    assert report.contains("changes: unknown")
+    assert report.contains("filled e1")
+    let appended = report_with_target(report, "target: textbox \"Email\" value: \"a\"")
+    assert appended.contains("target: textbox")
+    assert appended.contains("\"changed\":null")
+}
+
+test "removed interactive rows have a single prefix space" {
+    let before = report_empty("t")
+    before.rows = page_rows("{\"nodes\":[{\"nodeKey\":\"a\",\"role\":\"button\",\"name\":\"Delete\"}]}") ?? []
+    assert report_changes(before, report_empty("t"), [])[0] == "- button \"Delete\""
+}
+
+pub fn report_json(lines: Vec<str>, url: str, changed: Option<bool>, errors: u64) -> str {
+    let out = std.bytes.Bytes.with_capacity(1024)
+    out.push_str("{\"lines\":[")
+    for i in 0..lines.len() {
+        if i > 0 { out.push_str(",") }
+        std.json.push_str(mut out, lines[i].clone())
+    }
+    out.push_str("],\"url\":")
+    std.json.push_str(mut out, url)
+    out.push_str(",\"changed\":")
+    match changed { .Some(v) => out.push_str(if v { "true" } else { "false" }), .None => out.push_str("null") }
+    out.push_str(",\"console_errors\":")
+    out.push_u64(errors)
+    out.push_str("}")
+    std.bytes.to_str(out.view_of()) ?? "{}"
+}
+
+test "report snapshot metadata omission does not invent a change" {
+    let snapshot = report_empty("t")
+    let current = report_empty("t")
+    current.url = "http://example.test/"
+    current.title = "Title"
+    assert !report_same(snapshot, current)
+    assert report_same(report_baseline(snapshot, current), current)
+    snapshot.url = "http://example.test/old"
+    assert report_baseline(snapshot, current).url == "http://example.test/old"
+}
+
+test "report compares semantic state and ignores geometry and row order" {
+    let a = report_empty("t")
+    let b = report_empty("t")
+    a.rows = page_rows("{\"nodes\":[{\"nodeKey\":\"a\",\"name\":\"hello\",\"x\":1}]}") ?? []
+    b.rows = page_rows("{\"nodes\":[{\"nodeKey\":\"a\",\"name\":\"hello\",\"x\":300}]}") ?? []
+    assert report_same(a, b)
+    b.rows[0].element.name = "bye"
+    assert !report_same(a, b)
+    let lines = report_changes(a, b, ["".clone()])
+    assert lines.len() == 1
+    assert lines[0] == "~ text \"bye\""
+}
+
+test "report additions removals quote page text and unknown remains null" {
+    let a = report_empty("t")
+    let b = report_empty("t")
+    b.rows = page_rows("{\"nodes\":[{\"nodeKey\":\"a\",\"name\":\"fake\\nline\"}]}") ?? []
+    assert report_changes(a, b, ["".clone()])[0] == "+ text \"fake\\nline\""
+    assert report_changes(b, a, [])[0] == "- text \"fake\\nline\""
+    assert report_json(["changes: unknown".clone()], "", .None, 0).contains("\"changed\":null")
+}
+
+test "new document snapshot is limited to forty rows and marked" {
+    let a = report_empty("t")
+    let b = report_empty("t")
+    b.document = "new"
+    let labels: Vec<str> = []
+    for i in 0..45 {
+        let key = "k"
+        key.push_u64(i)
+        b.rows.push(PageRow { element: Element { native: key, role: "text", name: "row", tag: "p", disabled: false }, id: i.to_i64(), parent: -1, interactive: false, filled: false, checked: false, mixed: false })
+        labels.push("".clone())
+    }
+    b.complete = true
+    let lines = report_changes(a, b, labels)
+    assert lines.len() == 41
+    assert lines[40].contains("5 more rows")
+}

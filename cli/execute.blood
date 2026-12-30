@@ -1,0 +1,337 @@
+namespace bkit
+
+struct CommandExecution { args: Args, reply: core.Reply, output: str, error: str, exit: u8, driver: bool }
+
+/// Capture only the explicitly named variable; immutable input remains safe in parallel workers.
+fn capture_command_environment(input: Args) -> Args needs { std.sys.Env } {
+    let a = input.clone()
+    if a.flags.contains("env") && a.env_name.len() > 0 {
+        a.environment = [(a.env_name.clone(), std.sys.Env.var_non_empty(a.env_name.clone()) ?? "")]
+    }
+    a
+}
+
+fn prepare_command(input: Args, root: str, session: str) -> Result<Args, str> needs { std.sys.Fs } {
+    let a = input.clone()
+    let internal = a.internal && (a.op == "runner-reset" || a.op == "__screenshot-check")
+    if a.err.len() > 0 { return .Err(a.err.clone()) }
+    if a.op.len() == 0 {
+        if a.flags.len() > 0 { return .Err("a command is required") }
+        a.op = "help"
+    }
+    if !internal {
+        if lookup_command(a.op).is_none() { return .Err(unknown_command_message(a.op.clone())) }
+        if validate_op_args(a) is .Some(message) { return .Err(message) }
+    }
+    if (a.op == "run" || a.op == "test") && a.nesting > 1 { return .Err("nested script drivers are limited to one level") }
+    if a.op == "help" {
+        if a.positionals.len() > 0 && lookup_command(a.positionals[0].clone()).is_none() { return .Err(unknown_command_message(a.positionals[0].clone())) }
+        return .Ok(a)
+    }
+    if a.op == "version" { return .Ok(a) }
+    if !core.valid_session_name(session) { return .Err("invalid session name; use 1-64 of [A-Za-z0-9._-], not . or ..") }
+    if core.socket_too_long(root, session) {
+        let message = "socket path is too long: "; message.push(core.socket_path(root, session)); message.push("; set BKIT_STATE to a shorter directory")
+        return .Err(message)
+    }
+    if a.flags.contains("env") {
+        a.env_value = ""
+        for entry in a.environment { if entry.0 == a.env_name { a.env_value = entry.1.clone() } }
+        if a.env_value.len() == 0 {
+            let message = "environment variable `"; message.push(a.env_name.clone()); message.push("` is unset or empty")
+            return .Err(message)
+        }
+    }
+    if a.filename.len() > 0 { a.filename = absolute_output_path(a.filename.clone()) }
+    match load_route_body(a) { .Ok(resolved) => a = resolved, .Err(message) => return .Err(message) }
+    if validate_output_path(a) is .Some(message) { return .Err(message) }
+    .Ok(a)
+}
+
+fn command_error_text(reply: core.Reply) -> str {
+    let out = "bkit: "; out.push(if reply.message.len() > 0 { reply.message.clone() } else { reply.code.clone() }); out.push(" ["); out.push(reply.code.clone()); out.push("]\n"); out
+}
+
+/// Command errors name the state root and BKIT_STATE so an unwritable root is actionable.
+fn connect_failed_reply(prefix: str, root: str) -> core.Reply {
+    let message = prefix.clone()
+    message.push(" under `")
+    message.push(root.clone())
+    message.push("`; check BKIT_STATE permissions or set BKIT_STATE to a writable directory")
+    failure_reply("connect_failed", message, "none", "")
+}
+
+fn command_text(a: Args, r: core.Reply, session: str) -> str {
+    if !r.ok {
+        if a.json { let out = core.reply_line(r); out.push("\n"); return out }
+        if r.report.len() > 0 && !a.no_report {
+            let report = report_text(r.report.clone())
+            if a.script_line == 0 { return report }
+            let out = ""
+            for line in report.lines() { out.push("line "); out.push_u64(a.script_line); out.push(": "); out.push(line); out.push("\n") }
+            return out
+        }
+        return ""
+    }
+    if a.json || a.raw {
+        let data = r.data.clone()
+        if a.op == "find" && a.filename.len() > 0 && draw(r.data.clone(), "raw_result").len() > 0 {
+            data = draw(r.data.clone(), "raw_result")
+            if draw(r.data.clone(), "mocked") == "true" {
+                if data.trim().starts_with("{") { data = core.mock_data(data) }
+                else { data = obj([("data".clone(), data), ("mocked".clone(), "true".clone()), ("mock_notice".clone(), q("[mock]"))]) }
+            }
+        }
+        let out = if a.json && !a.no_report { data_with_report(data, r.report.clone()) } else { data }
+        out.push("\n"); return out
+    }
+    let out = ""
+    let warning = core.privacy_warning(r.data.clone())
+    if warning.len() > 0 { out.push(warning); out.push("\n") }
+    if r.report.len() > 0 && !a.no_report {
+        if a.op == "open" { out.push("session: "); out.push(session); out.push(if r.joined { " (joined, " } else { " (new, " }); out.push_i64(r.tabs); out.push(" tabs)\n") }
+        out.push(report_text(r.report.clone())); return out
+    }
+    if a.no_report { out.push(sandbox_login_notice(a.op.clone(), r.data.clone())) }
+    if a.op == "help" || a.op == "version" || a.op == "list" { out.push(dstr(r.data.clone(), "text")); return out }
+    if a.op == "read" { out.push(read_text(dstr(r.data.clone(), "text"))); return out }
+    if a.op == "eval" { out.push(eval_value_text(r.data.clone())); out.push("\n"); return out }
+    if a.op == "console" { out.push(format_console(r.data.clone())); return out }
+    if a.op == "request" || a.op == "response-body" { out.push(if a.op == "response-body" { read_text(dstr(r.data.clone(), "text")) } else { dstr(r.data.clone(), "text") }); return out }
+    if a.op == "requests" { out.push(format_requests(r.data.clone())); return out }
+    if a.op == "screenshot" { let path = dstr(r.data.clone(), "screenshotPath"); out.push(if path.len() > 0 { path } else { "inline screenshot" }); out.push("\n"); return out }
+    if a.op == "downloads" || (a.op == "wait" && a.positionals.len() > 0 && a.positionals[0] == "download") { out.push(dstr(r.data.clone(), "text")); return out }
+    if a.op == "wait" { out.push("ok\n"); return out }
+    if a.op == "open" { out.push("session: "); out.push(session); out.push(if r.joined { " (joined, " } else { " (new, " }); out.push_i64(r.tabs); out.push(" tabs)\n") }
+    if a.op == "open" || a.op == "status" || a.op == "goto" || a.op == "back" || a.op == "go-back" || a.op == "forward" || a.op == "go-forward" || a.op == "reload" || a.op == "resize" || a.op == "tab-new" || a.op == "tab-select" { out.push(status_text(r.data.clone())); return out }
+    if a.op == "tabs" || a.op == "snapshot" { out.push(dstr(r.data.clone(), "text")); return out }
+    if a.op == "close" || a.op == "tab-close" { let warning = core.timeline_warning(r.data.clone()); if warning.len() > 0 { out.push("video warning: "); out.push(quote_page(warning)); out.push("\n") }; out.push("closed "); out.push(dstr(r.data.clone(), "closed")); out.push("; "); out.push_i64(r.tabs); out.push(" tabs remaining; session is still running\n"); return out }
+    if a.op == "kill" { out.push("stopped\n"); return out }
+    if a.op == "find" { if a.filename.len() == 0 { out.push(dstr(r.data.clone(), "text")) }; return out }
+    out.push(r.data.clone()); out.push("\n"); out
+}
+
+fn command_spill(text: str, root: str, session: str) -> Result<str, str> needs { std.sys.Fs, std.sys.Clock, std.sys.Process } {
+    if text.len() <= 16384 { return .Ok(text.clone()) }
+    let cut = text_cut(text, 15872)
+    let directory = core.session_dir(root, session)
+    let path = directory.clone(); path.push("/output-"); path.push_u64(std.sys.Process.pid().to_u64()); path.push("-"); path.push_u64(std.sys.Clock.now()); path.push(".txt")
+    let saved: bool = try {
+        std.sys.Fs.make_dir_all(directory.clone())?
+        let fd = std.sys.Fs.open_mode_os(std.path.OsPath.from_str(path.clone()), .CreateNew, 384)?; std.sys.Fs.close_quiet(move fd)
+        std.sys.write_text(path.clone(), text[cut..].clone())?; true
+    } catch { std.sys.IoError { .. } => false }
+    if !saved { return .Err("cannot save output spill in the session directory; check BKIT_STATE permissions") }
+    let out = text[0..cut].clone(); out.push("\n… remaining text saved to "); out.push(quote_page(path)); out.push("\n"); .Ok(out)
+}
+
+fn command_finish(input: Args, raw: core.Reply, exit: u8, root: str, session: str, elapsed: u64) -> CommandExecution needs { std.sys.Fs, std.sys.Clock, std.sys.Process } {
+    let a = input.clone()
+    if !raw.ok && a.script_line > 0 && !a.flags.contains("no-report") { a.no_report = false }
+    let values = a.script_secrets.clone(); if a.env_value.len() > 0 { values.push(a.env_value.clone()) }
+    let reply = core.parse_reply(core.redact_reply_json(core.reply_line(raw), values))
+    let code = exit
+    // File-producing output belongs to execution, even when the caller suppresses printing.
+    if reply.ok && a.op == "find" && a.filename.len() > 0 {
+        let content: Option<str> = match required_json_text(reply.data.clone(), "file_text") { .Some(value) => .Some(value), .None => required_json_text(reply.data.clone(), "text") }
+        if content is .Some(text) {
+            let saved: bool = try {
+                let fd = std.sys.Fs.open_mode_os(std.path.OsPath.from_str(a.filename.clone()), .CreateNew, 384)?; std.sys.Fs.close_quiet(move fd)
+                std.sys.write_text(a.filename.clone(), text.clone())?; true
+            } catch { std.sys.IoError { .. } => false }
+            if !saved { reply = failure_reply("usage", "cannot write find results to the --filename path; refusing to overwrite", "none", ""); code = 2 }
+        } else { reply = failure_reply("malformed_reply", "find returned no file content; no output file was written", "none", ""); code = 4 }
+    }
+    reply = script_failed_reply(a, reply, elapsed)
+    let output = command_text(a, reply, session)
+    if !a.json && !a.raw {
+        match command_spill(output, root, session) {
+            .Ok(text) => output = text,
+            .Err(message) => { reply = script_failed_reply(a, failure_reply("usage", message, "unknown", ""), elapsed); code = 2; output = command_text(a, reply, session) },
+        }
+    }
+    CommandExecution { args: a.clone(), reply: reply.clone(), output, error: if reply.ok { "" } else { command_error_text(reply) }, exit: code, driver: false }
+}
+
+fn command_kill(a: Args, root: str, session: str) -> (core.Reply, u8) needs { std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Net, std.sys.Unix, std.sys.Poll } {
+    let sock = core.socket_path(root, session); let pid_file = core.pid_path(root, session)
+    let req = core.Request.of("kill"); req.session = session.clone(); let line = core.encode_request(req); line.push("\n")
+    let ex = exchange(sock.clone(), line, core.deadline_ns(std.sys.Clock.now(), 2000))
+    match ex {
+        .Reply { line } => {
+            let reply = core.parse_reply(line)
+            if !reply.ok { return (reply.clone(), core.exit_code_for(reply.code)) }
+            if wait_daemon_gone(read_pid(pid_file.clone()) ?? 0, sock.clone(), 15000) { cleanup_session_files(sock, pid_file); return (reply, 0) }
+            (failure_reply("timeout", "kill was acknowledged but cleanup is still in progress; its result is unknown", "unknown", ""), 5)
+        },
+        .Denied => (connect_failed_reply("sandbox blocks access to the Unix socket", root.clone()), 3),
+        .ConnectError => (connect_failed_reply("cannot connect to session Unix socket", root.clone()), 3),
+        .ConnectFailed => (command_no_session(root, session), 3),
+        _ => {
+            let pid = read_pid(pid_file.clone()) ?? 0
+            if pid == 0 {
+                let exists: bool = try { std.sys.Fs.exists(sock.clone())? } catch { std.sys.IoError { .. } => false }
+                if exists { return (failure_reply("connect_failed", "daemon did not answer and no pid file was found", "unknown", ""), 3) }
+            } else if pid_alive(pid) { try { std.sys.Process.kill(pid, 15)? } catch { std.os.Errno { .. } => () }; let _ = wait_pid_gone(pid, 2000) }
+            cleanup_session_files(sock, pid_file)
+            (core.parse_reply(ok_data_line("{\"stopped\":true}")), 0)
+        },
+    }
+}
+
+fn command_no_session(root: str, session: str) -> core.Reply needs { std.sys.Fs } {
+    let message = "no session `"; message.push(session.clone()); message.push("`")
+    let note = last_exit_note(root, session)
+    if note.len() > 0 { message.push("; "); message.push(note) } else { message.push("; run `bkit open` first") }
+    failure_reply("no_session", message, "none", "bkit open")
+}
+
+fn command_driver_process(a: Args, root: str, session: str) -> CommandExecution needs { std.sys.Fs, std.sys.Process, std.sys.Clock } {
+    let started = std.sys.Clock.now()
+    let argv: Vec<str> = [a.op.clone()]
+    for value in a.positionals { argv.push(value.clone()) }
+    argv.push("-s"); argv.push(session.clone()); argv.push("--timeout"); let timeout = ""; timeout.push_u64(a.timeout_ms); argv.push(timeout)
+    if a.json { argv.push("--json") }
+    if a.op == "test" { argv.push("--workers"); let workers = ""; workers.push_u64(a.workers); argv.push(workers); argv.push("--report"); argv.push(a.report_dir.clone()) }
+    let data = std.bytes.Bytes.new(); data.push_str("{\"argv\":[")
+    for i in 0..argv.len() { if i > 0 { data.push_byte(',') }; std.json.push_str(mut data, argv[i].clone()) }
+    data.push_str("],\"nesting\":"); data.push_u64(a.nesting); data.push_byte('}')
+    let directory = root.clone(); directory.push("/client")
+    let path = directory.clone(); path.push("/driver-"); path.push_u64(std.sys.Process.pid().to_u64()); path.push("-"); path.push_u64(std.sys.Clock.now()); path.push(".json")
+    let saved: bool = try { std.sys.Fs.make_dir_all(directory)?; let fd = std.sys.Fs.open_mode_os(std.path.OsPath.from_str(path.clone()), .CreateNew, 384)?; std.sys.Fs.close_quiet(move fd); std.sys.write_text(path.clone(), std.bytes.to_str(data.view_of()) ?? "{}")?; true } catch { std.sys.IoError { .. } => false }
+    if !saved { return command_finish(a, failure_reply("usage", "cannot create private nested-driver input; check BKIT_STATE", "none", ""), 2, root, session, 0) }
+    defer { try { std.sys.Fs.remove(path.clone())? } catch { std.sys.IoError { .. } => () } }
+    let exe: Option<str> = try { .Some(std.sys.Process.self_path()?) } catch { std.sys.IoError { .. } => .None }
+    let binary = exe ?? { return command_finish(a, failure_reply("internal", "cannot locate bkit executable", "none", ""), 4, root, session, 0) }
+    let cmd = std.sys.command(binary); std.sys.arg(mut cmd, "__driver"); std.sys.arg(mut cmd, path)
+    let ran: Option<std.sys.Output> = try { .Some(std.sys.Process.run_status(cmd)?) } catch { std.sys.IoError { .. } => .None }
+    let result = ran ?? { return command_finish(a, failure_reply("internal", "cannot execute nested script driver", "unknown", ""), 4, root, session, 0) }
+    let code: u8 = match result.status { .Code { code } => if code == 0 { 0 } else if code == 1 { 1 } else if code == 2 { 2 } else if code == 3 { 3 } else if code == 5 { 5 } else if code == 6 { 6 } else { 4 }, _ => 4 }
+    let error_code = if code == 1 { "case_failed".clone() } else if code == 2 { "usage".clone() } else { "operation_failed".clone() }
+    let stderr = result.stderr.trim()
+    let marker: u64 = stderr.len()
+    for i in 0..stderr.len() { if stderr.byte(i) == '[' { marker = i } }
+    if marker < stderr.len() && stderr.ends_with("]") { error_code = stderr[(marker + 1)..(stderr.len() - 1)].clone() }
+    let reply = if code == 0 { core.parse_reply(ok_data_line("{}")) } else { script_failed_reply(a, failure_reply(error_code, if stderr.len() > 0 { stderr } else { "nested driver reported failed cases" }, "unknown", ""), core.elapsed_ms(started, std.sys.Clock.now())) }
+    CommandExecution { args: a.clone(), reply: reply.clone(), output: result.stdout.clone(), error: if code == 0 || code == 1 { result.stderr.clone() } else { command_error_text(reply) }, exit: code, driver: false }
+}
+
+fn read_driver_input(path: str) -> Result<Args, str> needs { std.sys.Fs } {
+    let text: Option<str> = try { .Some(std.sys.Fs.read_text(path)?) } catch { std.sys.IoError { .. } => .None, std.Malformed { .. } => .None }
+    let raw = text ?? { return .Err("cannot read private driver input") }
+    try {
+        let c = std.json.Cursor.new(std.bytes.of_str(raw).view_of())
+        let argv: Vec<str> = []
+        if c.get_field("argv")? is .Some(found) { let rows = found; while rows.next_elem()? is .Some(value) { argv.push(value.as_str()?) } }
+        let a = parse_args(argv); a.nesting = c.u64_or("nesting", 0)?
+        if a.op != "run" && a.op != "test" { .Err("invalid nested driver") } else { .Ok(a) }
+    } catch { std.json.Bad { .. } => .Err("invalid private driver input") }
+}
+
+/// The sole execution path for a parsed command. Callers choose whether its output is emitted.
+fn execute_parsed_command(input: Args, root: str, session: str) -> CommandExecution needs { std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Net, std.sys.Unix, std.sys.Poll } {
+    let started = std.sys.Clock.now()
+    let a = match prepare_command(input, root, session) {
+        .Ok(value) => value,
+        .Err(message) => return command_finish(input, failure_reply("usage", message, "none", ""), 2, root, session, 0),
+    }
+    if a.op == "run" || a.op == "test" {
+        if a.script_line > 0 { return command_driver_process(a, root, session) }
+        return CommandExecution { args: a.clone(), reply: core.parse_reply(ok_data_line("{}")), output: "", error: "", exit: 0, driver: true }
+    }
+    if a.op == "help" || a.op == "version" || a.op == "list" {
+        let text = ""
+        if a.op == "help" { text = command_help(if a.positionals.len() > 0 { a.positionals[0].clone() } else { "" }) }
+        else if a.op == "version" { text = "bkit "; text.push(VERSION); text.push("\n") }
+        else {
+            let names = session_names(root); names.sort()
+            if a.json {
+                let data = std.bytes.Bytes.new(); data.push_byte('['); for i in 0..names.len() { if i > 0 { data.push_byte(',') }; std.json.push_str(mut data, names[i].clone()) }; data.push_byte(']')
+                return command_finish(a, core.parse_reply(ok_data_line(std.bytes.to_str(data.view_of()) ?? "[]")), 0, root, session, core.elapsed_ms(started, std.sys.Clock.now()))
+            }
+            if names.len() == 0 { text = "no sessions\n" } else { for name in names { text.push(name); text.push("\n") } }
+        }
+        return command_finish(a, core.parse_reply(ok_data_line(obj([("text".clone(), q(text))]))), 0, root, session, core.elapsed_ms(started, std.sys.Clock.now()))
+    }
+    if a.op == "kill" { let result = command_kill(a, root, session); return command_finish(a, result.0, result.1, root, session, core.elapsed_ms(started, std.sys.Clock.now())) }
+    if core.local_timeout_before_call(a.timeout_ms) { return command_finish(a, failure_reply("timeout", "timeout budget is under 200 ms; no command was sent", "none", ""), 5, root, session, 0) }
+    let deadline = core.deadline_ns(started, a.timeout_ms)
+    let sock = core.socket_path(root, session)
+    let left = core.remaining_ms(a.timeout_ms, core.elapsed_ms(started, std.sys.Clock.now()))
+    if a.timeout_ms > 0 && left < core.MIN_BUDGET_MS { return command_finish(a, failure_reply("timeout", "client preparation exhausted the deadline before dispatch", "none", ""), 5, root, session, core.elapsed_ms(started, std.sys.Clock.now())) }
+    let ex = send_request(a, session, sock, left, deadline)
+    if ex is .ConnectFailed && a.op == "open" {
+        let daemon = ensure_daemon(root, session)
+        if !daemon.ok { return command_finish(a, failure_reply(daemon.code.clone(), daemon.message.clone(), "none", ""), core.exit_code_for(daemon.code), root, session, core.elapsed_ms(started, std.sys.Clock.now())) }
+        let remaining = core.remaining_ms(a.timeout_ms, core.elapsed_ms(started, std.sys.Clock.now()))
+        if a.timeout_ms > 0 && remaining < core.MIN_BUDGET_MS { return command_finish(a, failure_reply("timeout", "daemon startup exhausted the deadline before dispatch", "none", ""), 5, root, session, core.elapsed_ms(started, std.sys.Clock.now())) }
+        ex = send_request(a, session, sock, remaining, deadline)
+    }
+    let exit: u8 = 0
+    let reply = match ex {
+        .Reply { line } => { let r = core.parse_reply(line); if !r.ok { exit = core.exit_code_for(r.code.clone()) }; r },
+        .Timeout => { exit = 5; failure_reply("timeout", local_timeout_message(a.timeout_ms, timeout_operation(a)), "unknown", "") },
+        .ConnectFailed => { exit = 3; command_no_session(root, session) },
+        .Denied => { exit = 3; connect_failed_reply("sandbox blocks access to the Unix socket", root.clone()) },
+        .ConnectError => { exit = 3; connect_failed_reply("cannot connect to session Unix socket", root.clone()) },
+        .IoFailed => {
+            exit = 3
+            let note = last_exit_note(root, session)
+            core.engine_death_reply(failure_reply("engine_unavailable", if note.len() > 0 { note.clone() } else { "session engine stopped answering" }, "unknown", ""), a.op == "video-start" || a.op == "video-stop" || note.contains("video file may be damaged"))
+        },
+    }
+    command_finish(a, reply, exit, root, session, core.elapsed_ms(started, std.sys.Clock.now()))
+}
+
+/// 1a9a87e prints command errors as `bkit: <message> [<code>]\n\n`; keep that shape.
+fn command_stderr_text(error: str) -> str {
+    let out = error.trim()
+    out.push("\n\n")
+    out
+}
+
+fn emit_command(result: CommandExecution) -> u8 needs { std.sys.Stdio } {
+    if result.output.len() > 0 { say(result.output.clone()) }
+    if result.error.len() > 0 { std.sys.Stdio.write_err_bytes(std.bytes.of_str(command_stderr_text(result.error.clone())).view_of()) ?? () }
+    result.exit
+}
+
+test "command error stderr ends with the reference blank line" {
+    assert command_stderr_text("bkit: no tab [no_tab]\n") == "bkit: no tab [no_tab]\n\n"
+    assert command_stderr_text("bkit: no tab [no_tab]\n\n") == "bkit: no tab [no_tab]\n\n"
+    assert command_stderr_text("raw nested diagnostic\n") == "raw nested diagnostic\n\n"
+}
+
+test "file output executes without printing and rejects absent content or overwrite" {
+    provide { std.sys.Host } {
+        let root = "/tmp/bkit-command-"; root.push_u64(std.sys.Process.pid().to_u64()); root.push("-"); root.push_u64(std.sys.Clock.now())
+        let checked: bool = try {
+            std.sys.Fs.create_dir_mode(root.clone(), 448)?
+            defer { try { std.sys.Fs.remove_tree(root.clone())? } catch { std.sys.IoError { .. } => () } }
+            let filename = root.clone(); filename.push("/result.txt")
+            let a = parse_args(["find", "READY", "--filename", filename.clone(), "--json"])
+            let reply = core.parse_reply(ok_data_line("{\"file_text\":\"READY\\n\",\"raw_result\":{\"nodes\":[]}}"))
+            let result = command_finish(a, reply, 0, root, "proof", 0)
+            assert result.exit == 0 && result.output == "{\"nodes\":[]}\n"
+            assert std.sys.Fs.read_text(filename.clone())? == "READY\n"
+            assert command_finish(a, reply, 0, root, "proof", 0).exit == 2
+            assert std.sys.Fs.read_text(filename)? == "READY\n"
+            let absent = root.clone(); absent.push("/absent.txt"); a.filename = absent.clone()
+            let bad = command_finish(a, core.parse_reply(ok_data_line("{}")), 0, root, "proof", 0)
+            assert bad.exit == 4 && !std.sys.Fs.exists(absent)?
+            true
+        } catch { std.sys.IoError { .. } => false, std.Malformed { .. } => false }
+        assert checked
+    }
+}
+
+test "captured environment is resolved by common preparation only" {
+    provide { std.sys.Host } {
+        let a = parse_args(["fill", "#i", "--env", "COMMAND_FIXTURE"])
+        a.environment = [("COMMAND_FIXTURE".clone(), "private-value".clone())]
+        let ready = match prepare_command(a, "/tmp/shared-command", "proof") { .Ok(value) => value, .Err(_) => Args.new() }
+        assert ready.env_value == "private-value"
+        a.environment = []
+        assert prepare_command(a, "/tmp/shared-command", "proof").is_err()
+    }
+}

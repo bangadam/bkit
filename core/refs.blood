@@ -1,0 +1,444 @@
+namespace core
+
+/// Longest element name printed in one snapshot line (Unicode scalar values).
+pub const NAME_MAX_CHARS: u64 = 100
+
+/// One interactive element as the engine reported it.
+pub struct Element {
+    pub native: str,
+    pub role: str,
+    pub name: str,
+    pub tag: str,
+    pub disabled: bool,
+}
+
+/// A ref this CLI handed to the user, plus the engine ref it points at and the generation
+/// that produced it.
+pub struct Binding {
+    pub native: str,
+    pub generation: u64,
+    pub role: str,
+    pub name: str,
+}
+
+/// Ref state for one tab: generation counter, monotonic label counter and current bindings.
+pub struct TabRefs {
+    pub tab: str,
+    pub generation: u64,
+    pub next: u64,
+    pub document: str,
+    pub bindings: Map<str, Binding>,
+}
+
+/// Per-tab ref table. Labels are `eN`, monotonic per tab and never reused, so a stale ref can
+/// never silently resolve to a different element: it resolves to nothing.
+pub struct RefTable {
+    tabs: Vec<TabRefs>,
+}
+
+/// A CLI-side ref failure (`stale_ref`).
+pub struct RefError {
+    pub code: str,
+    pub message: str,
+}
+
+pub fn RefTable.new() -> RefTable {
+    RefTable { tabs: [] }
+}
+
+/// Parses `interactiveElements` out of a `preview_snapshot` result object.
+pub fn parse_elements(raw_json: str) -> Vec<Element> fails { std.json.Bad } {
+    let out: Vec<Element> = []
+    let bytes = std.bytes.of_str(raw_json)
+    let c = std.json.Cursor.new(bytes.view_of())
+    let found: Option<std.json.Cursor> = c.get_field("interactiveElements")?
+    match found {
+        .None => (),
+        .Some(picked) => {
+            let arr = picked
+            loop {
+                match arr.next_elem()? {
+                    .None => break,
+                    .Some(node) => {
+                        let native = node.str_or("ref", "")?
+                        if native.len() > 0 {
+                            let role = node.str_or("role", "")?
+                            let name = node.str_or("name", "")?
+                            let tag = node.str_or("tag", "")?
+                            let disabled = node.bool_or("disabled", false)?
+                            out.push(Element {
+                                native: native.clone(),
+                                role: role.clone(),
+                                name: name.clone(),
+                                tag: tag.clone(),
+                                disabled: disabled,
+                            })
+                        }
+                    },
+                }
+            }
+        },
+    }
+    out
+}
+
+/// Finds the slot for `tab` or appends a fresh one (next label `e1`, generation `0`).
+fn RefTable.slot(mut t: RefTable, tab: str) -> u64 {
+    let i: u64 = 0
+    while i < t.tabs.len() {
+        if t.tabs[i].tab == tab {
+            return i
+        }
+        i += 1
+    }
+    t.tabs.push(TabRefs {
+        tab: tab.clone(),
+        generation: 0,
+        next: 1,
+        document: "",
+        bindings: Map.new(),
+    })
+    t.tabs.len() - 1
+}
+
+/// Starts a new generation for `tab`: bumps its generation and drops every current binding,
+/// keeping the monotonic label counter so old labels are never handed out again.
+pub fn RefTable.begin_generation(mut t: RefTable, tab: str) -> u64 {
+    let i = t.slot(tab)
+    t.tabs[i].generation += 1
+    t.tabs[i].bindings.clear()
+    t.tabs[i].generation
+}
+
+/// Assigns refs for a new snapshot of `tab`, returning labels parallel to `els`.
+pub fn RefTable.assign(mut t: RefTable, tab: str, els: Vec<Element>) -> Vec<str> {
+    let i = t.slot(tab)
+    let gen = t.tabs[i].generation
+    let labels: Vec<str> = []
+    for j in 0..els.len() {
+        let label = ""
+        for k in 1..t.tabs[i].next {
+            let key = "e"
+            key.push_u64(k)
+            if t.tabs[i].bindings.get_view(key.clone()) is .Some(binding) {
+                if binding.native == els[j].native { label = key.clone() }
+            }
+        }
+        if label.len() == 0 {
+            label.push("e")
+            label.push_u64(t.tabs[i].next)
+            t.tabs[i].next += 1
+        }
+        labels.push(label.clone())
+        let binding = Binding { native: els[j].native.clone(), generation: gen, role: els[j].role.clone(), name: els[j].name.clone() }
+        t.tabs[i].bindings.insert(label, binding)
+    }
+    labels
+}
+
+/// A new document invalidates all old refs, including page-side navigation.
+pub fn RefTable.observe_document(mut t: RefTable, tab: str, document: str) {
+    let i = t.slot(tab)
+    if document.len() > 0 && t.tabs[i].document != document {
+        if t.tabs[i].document.len() > 0 { t.invalidate(tab.clone()) }
+        t.tabs[i].document = document.clone()
+    }
+}
+
+/// Current generation for `tab` (`0` when the tab has never been snapshotted).
+pub fn RefTable.generation(t: RefTable, tab: str) -> u64 {
+    let i: u64 = 0
+    while i < t.tabs.len() {
+        if t.tabs[i].tab == tab {
+            return t.tabs[i].generation
+        }
+        i += 1
+    }
+    0
+}
+
+/// Invalidates every ref of `tab` without reusing its label counter (used when a tab closes).
+pub fn RefTable.invalidate(mut t: RefTable, tab: str) {
+    let i: u64 = 0
+    while i < t.tabs.len() {
+        if t.tabs[i].tab == tab {
+            t.tabs[i].generation += 1
+            t.tabs[i].bindings.clear()
+            return
+        }
+        i += 1
+    }
+}
+
+/// Resolves a user-supplied target: refs (`e5`) map to `aria-ref=<native>` for the tab's current
+/// generation; anything else (CSS selector, coordinates) passes through unchanged.
+pub fn RefTable.locator(t: RefTable, tab: str, target: str) -> Result<str, RefError> {
+    if !looks_like_ref(target) {
+        return .Ok(target.clone())
+    }
+    let i: u64 = 0
+    let found: u64 = t.tabs.len()
+    while i < t.tabs.len() {
+        if t.tabs[i].tab == tab {
+            found = i
+            i = t.tabs.len()
+        } else {
+            i += 1
+        }
+    }
+    if found < t.tabs.len() {
+        match t.tabs[found].bindings.get_view(target.clone()) {
+            .Some(b) => {
+                if b.generation == t.tabs[found].generation {
+                    let loc = "scene-node="
+                    loc.push(b.native.clone())
+                    return .Ok(loc)
+                }
+            },
+            .None => (),
+        }
+    }
+    let msg = "ref `"
+    msg.push(target.clone())
+    msg.push("` is stale; run `snapshot` again")
+    .Err(RefError { code: "stale_ref".clone(), message: msg })
+}
+
+/// Compare against the last observation actually printed for this ref. A changed identity
+/// is acknowledged once, so an explicit retry can act on the newly reported identity.
+pub fn RefTable.check_seen(mut t: RefTable, tab: str, label: str, current: Element) -> Result<bool, RefError> {
+    let i = t.slot(tab)
+    if t.tabs[i].bindings.get_view(label.clone()) is .Some(old) {
+        if old.role != current.role || old.name != current.name {
+            let message = label.clone()
+            message.push(" was ")
+            message.push(old.role.clone())
+            message.push(" \"")
+            message.push(display_name(old.name.clone()))
+            message.push("\", now ")
+            message.push(current.role.clone())
+            message.push(" \"")
+            message.push(display_name(current.name.clone()))
+            message.push("\"; no action was sent")
+            let binding = Binding { native: old.native.clone(), generation: old.generation, role: current.role.clone(), name: current.name.clone() }
+            t.tabs[i].bindings.insert(label.clone(), binding)
+            return .Err(RefError { code: "stale_ref".clone(), message })
+        }
+    }
+    .Ok(true)
+}
+
+/// `e` followed by 1..9 ASCII digits.
+pub fn RefTable.description(t: RefTable, tab: str, label: str) -> str {
+    for entry in t.tabs {
+        if entry.tab == tab {
+            if entry.bindings.get_view(label.clone()) is .Some(binding) {
+                let text = binding.role.clone()
+                text.push(" \"")
+                text.push(display_name(binding.name.clone()))
+                text.push("\"")
+                return text
+            }
+        }
+    }
+    ""
+}
+
+pub fn looks_like_ref(target: str) -> bool {
+    let n = target.len()
+    if n < 2 || n > 10 {
+        return false
+    }
+    if target.byte(0) != 'e' {
+        return false
+    }
+    for i in 1..n {
+        let c = target.byte(i)
+        if c < '0' || c > '9' {
+            return false
+        }
+    }
+    true
+}
+
+/// Length in bytes of the UTF-8 scalar starting at `at`, clamped to `end`.
+fn char_len(b: u8, at: u64, end: u64) -> u64 {
+    let n = if b < 0x80 { 1 } else if (b >> 5) == 0x6 { 2 } else if (b >> 4) == 0xE { 3 } else { 4 }
+    if at + n > end { end - at } else { n }
+}
+
+/// Flattens newlines/tabs/control bytes to spaces, escapes `\` and `"`, and cuts the name to
+/// `NAME_MAX_CHARS` Unicode scalar values so one element always renders as one line.
+pub fn display_name(raw: str) -> str {
+    let out = ""
+    let n = raw.len()
+    let at: u64 = 0
+    let count: u64 = 0
+    while at < n && count < NAME_MAX_CHARS {
+        let b = raw.byte(at)
+        let len = char_len(b, at, n)
+        if b < 0x80 {
+            if b == '\n' || b == '\r' || b == '\t' || b < 0x20 || b == 0x7f {
+                if b == '\n' { out.push("\\n") } else if b == '\r' { out.push("\\r") } else if b == '\t' { out.push("\\t") } else { out.push(" ") }
+            } else if b == '"' {
+                out.push("\\\"")
+            } else if b == '\\' {
+                out.push("\\\\")
+            } else {
+                out.push(raw[at..(at + 1)].clone())
+            }
+        } else {
+            out.push(raw[at..(at + len)].clone())
+        }
+        at += len
+        count += 1
+    }
+    if at < n { out.push("…") }
+    out
+}
+
+/// One default-format snapshot line (without trailing newline): `eN role "name"` plus
+/// ` [disabled]` when the element is disabled.
+pub fn format_element(label: str, e: Element) -> str {
+    let out = label.clone()
+    out.push(" ")
+    out.push(e.role.clone())
+    out.push(" \"")
+    out.push(display_name(e.name.clone()))
+    out.push("\"")
+    if e.disabled {
+        out.push(" [disabled]")
+    }
+    out
+}
+
+test "elements parse from a snapshot payload" {
+    let raw = "{\"interactiveElements\":[{\"ref\":\"r12-1\",\"role\":\"link\",\"name\":\"About\",\"tag\":\"a\",\"disabled\":false},{\"ref\":\"r12-2\",\"role\":\"textbox\",\"name\":\"Search\",\"tag\":\"input\",\"disabled\":true}]}"
+    let els = (try { parse_elements(raw.clone())? } catch { std.json.Bad { .. } => [] })
+    assert els.len() == 2
+    assert els[0].native == "r12-1"
+    assert els[0].role == "link"
+    assert els[0].name == "About"
+    assert !els[0].disabled
+    assert els[1].native == "r12-2"
+    assert els[1].disabled
+}
+
+test "ADR0021 refs survive observations and preserve numbers until navigation" {
+    let t = RefTable.new()
+    let els: Vec<Element> = [Element { native: "doc1:1".clone(), role: "button".clone(), name: "Go".clone(), tag: "button".clone(), disabled: false }]
+    t.observe_document("default", "doc1")
+    assert t.assign("default", els)[0] == "e1"
+    assert t.assign("default", els)[0] == "e1"
+    if t.locator("default", "e1") is .Ok(loc) { assert loc == "scene-node=doc1:1" } else { assert false }
+    assert t.assign("t1", els)[0] == "e1"
+    t.observe_document("default", "doc2")
+    assert t.locator("default", "e1").is_err()
+    assert t.locator("t1", "e1").is_ok()
+    assert t.assign("default", els)[0] == "e2"
+}
+
+test "stale ref error mentions snapshot and unknown tab refs are stale" {
+    let t = RefTable.new()
+    let bad = t.locator("default".clone(), "e1".clone())
+    assert bad.is_err()
+    let e = bad.err() ?? RefError { code: "".clone(), message: "".clone() }
+    assert e.code == "stale_ref"
+    assert e.message.contains("snapshot")
+}
+
+test "css selectors pass through untouched" {
+    let t = RefTable.new()
+    let a = t.locator("default".clone(), "#submit".clone())
+    assert a.is_ok()
+    if a is .Ok(v) { assert v == "#submit" }
+    let b = t.locator("default".clone(), "button.primary".clone())
+    assert b.is_ok()
+    if b is .Ok(v) { assert v == "button.primary" }
+    let c = t.locator("default".clone(), "a >> text=Go".clone())
+    assert c.is_ok()
+    if c is .Ok(v) { assert v == "a >> text=Go" }
+}
+
+test "looks_like_ref recognises eN only" {
+    assert looks_like_ref("e1")
+    assert looks_like_ref("e12")
+    assert looks_like_ref("e999999999")
+    assert !looks_like_ref("e")
+    assert !looks_like_ref("E1")
+    assert !looks_like_ref("e1x")
+    assert !looks_like_ref("e1 ")
+    assert !looks_like_ref("e1234567890")
+    assert !looks_like_ref("#e1")
+    assert !looks_like_ref(".btn")
+    assert !looks_like_ref("")
+}
+
+test "line format, escaping and unicode-safe truncation" {
+    let el = Element { native: "r1".clone(), role: "link".clone(), name: "About".clone(), tag: "a".clone(), disabled: false }
+    assert format_element("e1".clone(), el) == "e1 link \"About\""
+    let dis = Element { native: "r2".clone(), role: "button".clone(), name: "Go".clone(), tag: "button".clone(), disabled: true }
+    assert format_element("e2".clone(), dis) == "e2 button \"Go\" [disabled]"
+
+    // Quotes, backslashes and newlines never break the one-line contract.
+    let messy = Element { native: "r3".clone(), role: "button".clone(), name: "a\"b\nc\td\\e".clone(), tag: "button".clone(), disabled: false }
+    let line = format_element("e3".clone(), messy)
+    assert line == "e3 button \"a\\\"b\\nc\\td\\\\e\""
+    assert !line.contains("\n")
+
+    // ASCII truncation to 100 chars.
+    let ascii = ""
+    for _ in 0..130 { ascii.push("a") }
+    let long_el = Element { native: "r4".clone(), role: "button".clone(), name: ascii.clone(), tag: "button".clone(), disabled: false }
+    let cut = format_element("e4".clone(), long_el)
+    assert cut.len() == "e4 button \"".len() + NAME_MAX_CHARS + "…".len() + 1
+    assert cut == "e4 button \"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa…\""
+
+    // Multi-byte scalars are cut at a character boundary, never mid-codepoint.
+    let uni = ""
+    for _ in 0..120 { uni.push("é") }
+    let uni_el = Element { native: "r5".clone(), role: "button".clone(), name: uni.clone(), tag: "button".clone(), disabled: false }
+    let uni_line = format_element("e5".clone(), uni_el)
+    let expect_uni = "e5 button \""
+    for _ in 0..100 { expect_uni.push("é") }
+    expect_uni.push("…\"")
+    assert uni_line == expect_uni
+
+    let emoji = ""
+    for _ in 0..101 { emoji.push("😀") }
+    let emoji_el = Element { native: "r6".clone(), role: "button".clone(), name: emoji.clone(), tag: "button".clone(), disabled: false }
+    let emoji_line = format_element("e6".clone(), emoji_el)
+    let expect_emoji = "e6 button \""
+    for _ in 0..100 { expect_emoji.push("😀") }
+    expect_emoji.push("…\"")
+    assert emoji_line == expect_emoji
+}
+
+test "ADR0021 empty snapshot does not invalidate refs" {
+    let t = RefTable.new()
+    let els: Vec<Element> = [Element { native: "r1".clone(), role: "link".clone(), name: "About".clone(), tag: "a".clone(), disabled: false }]
+    let first = t.assign("default".clone(), els)
+    assert first[0] == "e1"
+    let empty: Vec<Element> = []
+    let none = t.assign("default".clone(), empty)
+    assert none.len() == 0
+    assert t.generation("default".clone()) == 0
+    assert t.locator("default".clone(), "e1".clone()).is_ok()
+}
+
+
+test "ADR0021 changed identity rejects once and acknowledges the new printed name" {
+    let t = RefTable.new()
+    let old = Element { native: "doc:1".clone(), role: "button".clone(), name: "Delete Budi".clone(), tag: "button".clone(), disabled: false }
+    let current = Element { native: "doc:1".clone(), role: "button".clone(), name: "Delete Siti".clone(), tag: "button".clone(), disabled: false }
+    let one: Vec<Element> = [old]
+    assert t.assign("tab", one)[0] == "e1"
+    let rejected = t.check_seen("tab", "e1", current)
+    assert rejected.is_err()
+    if rejected is .Err(e) {
+        assert e.code == "stale_ref"
+        assert e.message.contains("Delete Budi")
+        assert e.message.contains("Delete Siti")
+    }
+    assert t.check_seen("tab", "e1", current).is_ok()
+}

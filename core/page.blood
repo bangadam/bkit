@@ -1,0 +1,201 @@
+namespace core
+
+/// A scene row and its hierarchy, retained for pure page rendering.
+pub struct PageRow {
+    pub element: Element,
+    pub id: i64,
+    pub parent: i64,
+    pub interactive: bool,
+    pub filled: bool,
+    pub checked: bool,
+    pub mixed: bool,
+}
+
+pub fn interactive_role(role: str, tag: str) -> bool {
+    role == "button" || role == "link" || role == "textbox" || role == "checkbox" || role == "radio" || role == "combobox" || role == "slider" || role == "spinbutton" || role == "switch" || role == "menuitem" || role == "tab" || tag == "input" || tag == "select" || tag == "textarea" || tag == "button"
+}
+
+pub fn page_rows(raw: str) -> Vec<PageRow> fails { std.json.Bad } {
+    let rows: Vec<PageRow> = []
+    let c = std.json.Cursor.new(std.bytes.of_str(raw).view_of())
+    let _ = c.str_or("documentId", "")?
+    let _ = c.str_or("sceneId", "")?
+    let _ = c.bool_or("truncated", false)?
+    // A missing nodes array is an unreadable scene, never an empty page.
+    let arr = c.get_field("nodes")? ?? c
+    {
+        loop {
+            match arr.next_elem()? {
+                .None => break,
+                .Some(n) => {
+                    let filled = false
+                    let checked = false
+                    let mixed = false
+                    if n.get_field("state")? is .Some(state) {
+                        filled = state.bool_or("filled", false)?
+                        if state.get_field("checked")? is .Some(value) {
+                            mixed = (std.bytes.to_str(value.raw() ?? std.bytes.of_str("null").view_of()) ?? "null") == "\"mixed\""
+                            if !mixed { checked = state.bool_or("checked", false)? }
+                        }
+                    }
+                    rows.push(PageRow {
+                        element: Element { native: n.str_or("nodeKey", "")?, role: n.str_or("role", "text")?, name: n.str_or("name", "")?, tag: n.str_or("tag", "")?, disabled: n.bool_or("disabled", false)? },
+                        id: n.i64_or("id", rows.len().to_i64())?, parent: n.i64_or("parent", -1)?, interactive: n.bool_or("interactive", false)? || interactive_role(n.str_or("role", "")?, n.str_or("tag", "")?), filled, checked, mixed,
+                    })
+                },
+            }
+        }
+    }
+    rows
+}
+
+fn without_spaces(text: str) -> str {
+    let out = ""
+    let flat = text.replace("\n", "").replace("\r", "").replace("\t", "")
+    for part in flat.split(" ") { out.push(part) }
+    out
+}
+
+fn represented_by_children(name: str, children: str) -> bool {
+    let flat_name = without_spaces(name.clone())
+    let flat_children = without_spaces(children)
+    flat_children == flat_name || (name.len() >= 256 && flat_children.starts_with(flat_name))
+}
+
+/// Suppress a wrapper only when its entire name is represented by its direct children.
+/// A partial wrapper remains the text source and suppresses its noninteractive descendants.
+pub fn page_visible(rows: Vec<PageRow>, at: u64, interactive: bool) -> bool {
+    if rows[at].interactive { return true }
+    if interactive || rows[at].element.name.len() == 0 { return false }
+    let children = ""
+    for j in 0..rows.len() {
+        if rows[j].parent == rows[at].id && rows[j].element.name.len() > 0 {
+            if children.len() > 0 { children.push(" ") }
+            children.push(rows[j].element.name.clone())
+        }
+    }
+    if represented_by_children(rows[at].element.name.clone(), children) { return false }
+    let parent = rows[at].parent
+    let steps: u64 = 0
+    while parent >= 0 && steps < rows.len() {
+        let found = false
+        for j in 0..rows.len() {
+            if rows[j].id == parent {
+                if rows[j].element.name.len() > 0 {
+                    let parts = ""
+                    for k in 0..rows.len() {
+                        if rows[k].parent == rows[j].id && rows[k].element.name.len() > 0 {
+                            if parts.len() > 0 { parts.push(" ") }
+                            parts.push(rows[k].element.name.clone())
+                        }
+                    }
+                    if !represented_by_children(rows[j].element.name.clone(), parts) && !rows[j].interactive && rows[j].element.tag != "body" && rows[j].element.tag != "html" && rows[j].element.name.len() < 256 { return false }
+                }
+                parent = rows[j].parent
+                found = true
+                break
+            }
+        }
+        if !found { break }
+        steps += 1
+    }
+    true
+}
+
+pub fn page_line(row: PageRow, label: str) -> str {
+    let line = if row.interactive { format_element(label, row.element) } else {
+        let text = if row.element.role == "heading" { "heading \"".clone() } else { "text \"".clone() }
+        text.push(display_name(row.element.name.clone()))
+        text.push("\"")
+        text
+    }
+    if row.filled { line.push(" [filled]") }
+    if row.mixed { line.push(" [mixed]") } else if row.checked { line.push(" [checked]") }
+    line
+}
+
+pub fn page_text_data(text: str, total: u64, shown: u64, truncated: bool) -> str {
+    let out = std.bytes.Bytes.with_capacity(text.len() + 100)
+    out.push_str("{\"text\":")
+    std.json.push_str(mut out, text)
+    out.push_str(",\"total\":")
+    out.push_u64(total)
+    out.push_str(",\"shown\":")
+    out.push_u64(shown)
+    out.push_str(",\"truncated\":")
+    out.push_str(if truncated { "true" } else { "false" })
+    out.push_str("}")
+    std.bytes.to_str(out.view_of()) ?? "{}"
+}
+
+test "mixed checkbox preserves its scene siblings and state" {
+    let rows = page_rows("{\"nodes\":[{\"role\":\"checkbox\",\"name\":\"Choice\",\"state\":{\"checked\":\"mixed\"}},{\"role\":\"button\",\"name\":\"Go\"}]}") ?? []
+    assert rows.len() == 2
+    assert rows[0].mixed
+    assert !rows[0].checked
+    assert page_line(rows[0], "e1") == "e1 checkbox \"Choice\" [mixed]"
+    assert page_line(rows[1], "e2") == "e2 button \"Go\""
+}
+
+test "unreadable scene cannot masquerade as an empty page" {
+    let missing: Option<Vec<PageRow>> = try { .Some(page_rows("{}")?) } catch { std.json.Bad { .. } => .None }
+    let malformed: Option<Vec<PageRow>> = try { .Some(page_rows("{\"nodes\":[{\"state\":{\"checked\":\"broken\"}}]}")?) } catch { std.json.Bad { .. } => .None }
+    assert missing.is_none()
+    assert malformed.is_none()
+    assert (page_rows("{\"nodes\":[]}") ?? []).len() == 0
+}
+
+test "wrapper comparison ignores spaces inserted between children" {
+    let rows = page_rows("{\"nodes\":[{\"id\":0,\"tag\":\"div\",\"name\":\"Baris 1Buka 1\"},{\"id\":1,\"parent\":0,\"tag\":\"span\",\"name\":\"Baris 1\"},{\"id\":2,\"parent\":0,\"role\":\"button\",\"name\":\"Buka 1\"}]}") ?? []
+    assert !page_visible(rows, 0, false)
+    assert page_visible(rows, 1, false)
+    assert page_visible(rows, 2, false)
+}
+
+test "long partial wrapper preserves direct text and children" {
+    let name = "PENTING: belum dibayar "
+    for _ in 0..250 { name.push("x") }
+    let rows: Vec<PageRow> = [
+        PageRow { element: Element { native: "a", role: "text", name, tag: "div", disabled: false }, id: 0, parent: -1, interactive: false, filled: false, checked: false, mixed: false },
+        PageRow { element: Element { native: "b", role: "text", name: "long", tag: "p", disabled: false }, id: 1, parent: 0, interactive: false, filled: false, checked: false, mixed: false },
+    ]
+    assert page_visible(rows, 0, false)
+    assert page_visible(rows, 1, false)
+}
+
+test "truncated wrapper prefix already represented by children is suppressed" {
+    let name = ""
+    for _ in 0..256 { name.push("a") }
+    let children = name.clone()
+    children.push("b")
+    assert represented_by_children(name, children)
+}
+
+test "long body wrapper cannot hide block text rows" {
+    let rows = page_rows("{\"nodes\":[{\"id\":0,\"tag\":\"body\",\"name\":\"Row 0 Row 1\"},{\"id\":1,\"parent\":0,\"tag\":\"p\",\"name\":\"Row 0\"},{\"id\":2,\"parent\":0,\"tag\":\"p\",\"name\":\"Row 1\"}]}") ?? []
+    assert !page_visible(rows, 0, false)
+    assert page_visible(rows, 1, false)
+    assert page_visible(rows, 2, false)
+}
+
+test "disabled controls remain interactive even when engine interactive is false" {
+    let rows = page_rows("{\"nodes\":[{\"nodeKey\":\"k\",\"role\":\"button\",\"name\":\"Disabled\",\"interactive\":false,\"disabled\":true}]}") ?? []
+    assert rows[0].interactive
+    assert page_visible(rows, 0, true)
+    assert page_line(rows[0], "e1") == "e1 button \"Disabled\" [disabled]"
+}
+
+test "page keeps partial wrapper text and suppresses its repeated child" {
+    let rows = page_rows("{\"nodes\":[{\"id\":0,\"name\":\"Halo tebal dunia\"},{\"id\":1,\"parent\":0,\"name\":\"tebal\"}]}") ?? []
+    assert rows.len() == 2
+    assert page_visible(rows, 0, false)
+    assert !page_visible(rows, 1, false)
+}
+
+test "page suppresses complete wrapper and keeps heading and interactive state" {
+    let rows = page_rows("{\"nodes\":[{\"id\":0,\"name\":\"Bill Pay\"},{\"id\":1,\"parent\":0,\"role\":\"heading\",\"name\":\"Bill\"},{\"id\":2,\"parent\":0,\"role\":\"button\",\"name\":\"Pay\",\"interactive\":true,\"state\":{\"filled\":true,\"checked\":true}}]}") ?? []
+    assert !page_visible(rows, 0, false)
+    assert page_visible(rows, 1, false)
+    assert !page_visible(rows, 1, true)
+    assert page_line(rows[2], "e1") == "e1 button \"Pay\" [filled] [checked]"
+}

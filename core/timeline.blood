@@ -1,0 +1,90 @@
+namespace core
+
+pub fn timeline_mask(text: str, values: Vec<str>) -> str {
+    let result = text.clone()
+    for value in values {
+        if value.len() == 0 { continue }
+        let out = ""; let start: u64 = 0; let i: u64 = 0
+        while i + value.len() <= result.len() {
+            if result[i..(i + value.len())] == value { out.push(result[start..i].clone()); out.push("***"); i += value.len(); start = i } else { i += 1 }
+        }
+        out.push(result[start..].clone()); result = out
+    }
+    result
+}
+
+pub fn timeline_command(req: Request) -> str {
+    let command = req.op.clone()
+    if req.arg.len() > 0 { command.push(" "); command.push(req.arg.clone()) }
+    if req.path.len() > 0 && (req.op == "video-start" || req.op == "trace-start" || req.op == "screenshot" || req.op == "pdf" || req.op == "state-save" || req.op == "state-load") { command.push(" "); command.push(req.path.clone()) }
+    if req.value.len() > 0 {
+        command.push(" ")
+        command.push(if req.secret || req.op == "type" || req.op == "fill" || req.op == "select" || req.op == "route" { "***" } else { req.value.clone() })
+    }
+    command
+}
+
+pub fn timeline_line(ms: u64, req: Request, box_json: str, reply: Reply, mocked: bool, secrets: Vec<str>) -> str {
+    let out = std.bytes.Bytes.new()
+    out.push_str("{\"time_ms\":"); out.push_u64(ms)
+    out.push_str(",\"command\":"); std.json.push_str(mut out, timeline_mask(timeline_command(req), secrets))
+    out.push_str(",\"target\":"); std.json.push_str(mut out, timeline_mask(req.arg.clone(), secrets))
+    out.push_str(",\"box\":"); out.push_str(if box_json.len() > 0 { box_json } else { "null" })
+    out.push_str(",\"ok\":"); out.push_str(if reply.ok { "true" } else { "false" })
+    let warning = timeline_warning(reply.data.clone())
+    let privacy = privacy_warning(reply.data.clone())
+    let shown_warning = if privacy.len() > 0 { privacy.clone() } else { warning.clone() }
+    let result_text = if reply.code == "privacy_warning" { privacy.clone() } else if reply.ok { if warning.len() > 0 { warning.clone() } else { "ok".clone() } } else { reply.message.clone() }
+    out.push_str(",\"result\":"); std.json.push_str(mut out, timeline_mask(result_text, secrets))
+    out.push_str(",\"warning\":"); std.json.push_str(mut out, timeline_mask(shown_warning, secrets))
+    out.push_str(",\"proof\":"); out.push_str(if reply.ok && req.op == "expect" { "true" } else { "false" })
+    out.push_str(",\"mocked\":"); out.push_str(if mocked { "true" } else { "false" })
+    out.push_str(",\"label\":"); std.json.push_str(mut out, if mocked { "[mock]" } else { "" })
+    out.push_str("}\n")
+    std.bytes.to_str(out.view_of()) ?? ""
+}
+
+pub fn privacy_warning(data: str) -> str {
+    try { std.json.Cursor.new(std.bytes.of_str(data).view_of()).str_or("privacy_warning", "")? } catch { std.json.Bad { .. } => "" }
+}
+
+pub fn timeline_warning(data: str) -> str {
+    try {
+        let c = std.json.Cursor.new(std.bytes.of_str(data).view_of())
+        let warning = c.str_or("warning", "")?
+        if warning.len() > 0 { warning } else {
+            match c.get_field("video")? { .Some(v) => v.str_or("warning", "")?, .None => "" }
+        }
+    } catch { std.json.Bad { .. } => "" }
+}
+
+pub fn mock_data(data: str) -> str {
+    let already: bool = try { std.json.Cursor.new(std.bytes.of_str(data).view_of()).bool_or("mocked", false)? } catch { std.json.Bad { .. } => false }
+    if already { return data.clone() }
+    let text = data.trim()
+    if !text.starts_with("{") || !text.ends_with("}") { return data.clone() }
+    let result = text[0..(text.len() - 1)].clone()
+    if text.len() > 2 { result.push(",") }
+    result.push("\"mocked\":true,\"mock_notice\":\"[mock]\"}")
+    result
+}
+
+test "timeline masks all typed values and only expectations prove success" {
+    let r = Request.of("type"); r.arg = "#p"; r.value = "private-value"; r.secret = true
+    let reply = Reply { ok: true, code: "", message: "", data: "{}", effect: "", next: "", joined: false, tabs: -1, report: "" }
+    let line = timeline_line(25, r, "{\"x\":1,\"y\":2,\"w\":3,\"h\":4}", reply, true, [])
+    assert !line.contains("private-value")
+    assert line.contains("\"command\":\"type #p ***\"")
+    assert line.contains("\"target\":\"#p\"")
+    assert line.contains("[mock]")
+    assert line.contains("\"proof\":false")
+    assert timeline_mask("a secret secret z", ["secret"]) == "a *** *** z"
+    assert mock_data("{}") == "{\"mocked\":true,\"mock_notice\":\"[mock]\"}"
+    assert mock_data(mock_data("{}")) == mock_data("{}")
+    assert timeline_warning("{\"video\":{\"warning\":\"identical frames\"}}") == "identical frames"
+    let stopped = reply.clone()
+    stopped.data = "{\"warning\":\"Some animations could not be recorded; compositor-only animation is unsupported\"}"
+    let stop = Request.of("video-stop")
+    let stop_line = timeline_line(50, stop, "null", stopped, false, [])
+    assert stop_line.contains("Some animations could not be recorded; compositor-only animation is unsupported")
+}

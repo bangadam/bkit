@@ -1,0 +1,471 @@
+namespace core
+
+/// What one `dormer session` round trip produced.
+pub enum CallResult {
+    /// The engine answered the request id.
+    Got { reply: Reply }
+    /// The wait budget ran out before the matching reply arrived.
+    TimedOut
+    /// The engine child exited or its pipes broke.
+    Dead
+}
+
+/// A live `dormer session` child.
+///
+/// Linear on purpose: `stop` is the only way to release the child and its pipes.
+pub struct EngineChild {
+    child: std.sys.IoChild,
+    inbox: std.bytes.Bytes,
+}
+
+/// Spawns `dormer session` (resolved through `PATH`).
+pub fn EngineChild.start(program: str) -> EngineChild needs { std.sys.Process } fails { std.sys.IoError } {
+    let cmd = std.sys.command(program)
+    std.sys.arg(mut cmd, "session")
+    let child = std.sys.spawn_io(cmd, std.sys.SpawnOptions {
+        stdin: std.sys.StdinMode.Pipe,
+        stdout: std.sys.Stream.Capture,
+        stderr: std.sys.Stream.Inherit,
+        own_group: true,
+        reset_sigpipe: true,
+    })?
+    EngineChild { child: child, inbox: std.bytes.Bytes.with_capacity(65536) }
+}
+
+/// Kills the child and releases its pipes.
+pub fn EngineChild.stop(move e: EngineChild) needs { std.sys.Process } {
+    std.sys.IoChild.abort(move e.child)
+}
+
+fn build_envelope(id: u64, tool: str, arguments_json: str) -> str {
+    let out = std.bytes.Bytes.with_capacity(256)
+    out.push_str("{\"v\":2,\"id\":")
+    out.push_u64(id)
+    out.push_str(",\"name\":")
+    std.json.push_str(mut out, tool)
+    out.push_str(",\"arguments\":")
+    out.push_bytes(std.bytes.of_str(arguments_json).view_of())
+    out.push_str("}\n")
+    std.bytes.to_str(out.view_of()) ?? ""
+}
+
+/// One read from the child; `0` on timeout, EOF, or error (caller disambiguates by deadline/exit).
+fn read_once(mut child: std.sys.IoChild, mut into: std.bytes.Bytes, budget_ns: u64) -> u64 needs { std.sys.Process } {
+    let got: u64 = try {
+        std.sys.IoChild.read_stdout_within(mut child, mut into, budget_ns)?
+    } catch {
+        std.sys.IoError { .. } => 0,
+    }
+    got
+}
+
+/// Pops one complete line (without `\n`) from the front of `inbox`.
+fn EngineChild.take_line(mut e: EngineChild) -> Option<str> {
+    let n = e.inbox.len()
+    if n == 0 {
+        return .None
+    }
+    let nl = std.bytes.find_byte(e.inbox, 0, n, '\n')
+    if nl == n {
+        return .None
+    }
+    let span = std.bytes.Span { off: 0, len: nl.to_u32() }
+    let raw = e.inbox.view_span(span)
+    let line: str = try {
+        std.bytes.to_str(raw)?.trim().clone()
+    } catch {
+        std.Malformed { .. } => "".clone(),
+    }
+    e.inbox.consume(nl + 1)
+    .Some(line)
+}
+
+/// The `id` of one `dormer session` stdout line.
+pub fn parse_incoming_id(line: str) -> Option<u64> fails { std.json.Bad } {
+    if line.len() == 0 {
+        return .None
+    }
+    let c = std.json.Cursor.new(std.bytes.of_str(line).view_of())
+    c.opt_u64("id")?
+}
+
+/// Splits an engine reply line `{"v":2,"id":N,"result":...}` into success or engine error.
+///
+/// Success = the result object itself; failure = a result carrying `error` and/or `code`.
+/// The result JSON is kept verbatim in `data`.
+pub fn parse_engine_reply(line: str) -> Reply {
+    let parsed: Option<Reply> = try {
+        let c = std.json.Cursor.new(std.bytes.of_str(line).view_of())
+        let res_opt: Option<std.json.Cursor> = c.get_field("result")?
+        match res_opt {
+            .None => .Some(Reply { ok: false, code: "malformed_reply", message: "Engine reply has no result", data: "{}", effect: "unknown", next: "", joined: false, tabs: -1, report: "" }),
+            .Some(r) => {
+                let code = r.str_or("code", "")?
+                let msg = r.str_or("error", "")?
+                let raw = (std.bytes.to_str(r.raw() ?? std.bytes.of_str("{}").view_of()) ?? "{}").clone()
+                if code.len() > 0 || msg.len() > 0 {
+                    let err_code = if code.len() > 0 { code.clone() } else { "operation_failed".clone() }
+                    let err_msg = if msg.len() > 0 { msg.clone() } else { "Engine reported an error" }
+                    .Some(Reply { ok: false, code: err_code, message: err_msg, data: raw, effect: if r.str_or("outcome", "")? == "rejected" { "none" } else { "unknown" }, next: "", joined: false, tabs: -1, report: "" })
+                } else {
+                    .Some(Reply { ok: true, code: "", message: "", data: raw, effect: "", next: "", joined: false, tabs: -1, report: "" })
+                }
+            },
+        }
+    } catch {
+        std.json.Bad { .. } => .None,
+    }
+    parsed ?? Reply { ok: false, code: "malformed_reply", message: "Engine reply is not valid JSON", data: "{}", effect: "unknown", next: "", joined: false, tabs: -1, report: "" }
+}
+
+/// The 20 web-capability tools that ADR-0008 requires before a session may start.
+pub fn required_web_tools() -> Vec<str> {
+    let out: Vec<str> = []
+    out.push("preview_open")
+    out.push("preview_status")
+    out.push("preview_close")
+    out.push("preview_resize")
+    out.push("preview_navigate")
+    out.push("preview_evaluate")
+    out.push("preview_act")
+    out.push("preview_snapshot")
+    out.push("scene_query")
+    out.push("preview_capture")
+    out.push("preview_trace")
+    out.push("preview_wait_for")
+    out.push("preview_back")
+    out.push("preview_forward")
+    out.push("preview_reload")
+    out.push("preview_cookies")
+    out.push("preview_events")
+    out.push("preview_handoff")
+    out.push("preview_send")
+    out.push("preview_receive")
+    out.push("preview_set_cookies")
+    out
+}
+
+/// Names of the tools in `dormer list` output whose `_meta.capability` is `"web"`.
+fn web_tool_names(json: str) -> Option<Vec<str>> {
+    let parsed: Option<Vec<str>> = try {
+        let c = std.json.Cursor.new(std.bytes.of_str(json).view_of())
+        let kind = c.kind()?
+        if kind is .Array {
+            let names: Vec<str> = []
+            loop {
+                match c.next_elem()? {
+                    .None => break,
+                    .Some(item) => {
+                        let meta: Option<std.json.Cursor> = item.get_field("_meta")?
+                        match meta {
+                            .Some(m) => {
+                                if m.str_or("capability", "")? == "web" || item.str_or("name", "")? == "scene_query" {
+                                    let name = item.str_or("name", "")?
+                                    if name.len() > 0 {
+                                        names.push(name)
+                                    }
+                                }
+                            },
+                            .None => (),
+                        }
+                    },
+                }
+            }
+            .Some(names)
+        } else {
+            .None
+        }
+    } catch {
+        std.json.Bad { .. } => .None,
+    }
+    parsed
+}
+
+/// Required web tools missing from `dormer list` output, or `None` when the output is not a JSON array.
+pub fn missing_web_tools(json: str) -> Option<Vec<str>> {
+    match web_tool_names(json) {
+        .None => .None,
+        .Some(have) => {
+            let missing: Vec<str> = []
+            let required = required_web_tools()
+            for i in 0..required.len() {
+                if !have.contains(required[i].clone()) {
+                    missing.push(required[i].clone())
+                }
+            }
+            .Some(missing)
+        },
+    }
+}
+
+/// Result of the startup capability probe (`dormer list`).
+pub struct Probe {
+    pub ok: bool,
+    pub code: str,
+    pub message: str,
+    pub fill: bool,
+    pub evaluate_locator: bool,
+    pub identity_guard: bool,
+    pub popup_downloads: bool,
+    pub schema: str,
+}
+
+pub fn engine_property(json: str, name: str, field: str) -> bool {
+    try {
+        let tools = std.json.Cursor.new(std.bytes.of_str(json).view_of())
+        loop {
+            match tools.next_elem()? {
+                .None => break,
+                .Some(tool) => {
+                    if tool.str_or("name", "")? == name {
+                        if tool.get_field("inputSchema")? is .Some(schema) {
+                            if schema.get_field("properties")? is .Some(props) { return props.get_field(field)?.is_some() }
+                        }
+                    }
+                },
+            }
+        }
+    } catch { std.json.Bad { .. } => () }
+    false
+}
+
+test "popup download support must be explicitly advertised" {
+    assert !engine_property("[]", "preview_open", "popupDownloads")
+    assert !engine_property("[{\"name\":\"preview_open\",\"inputSchema\":{\"properties\":{\"downloadDirectory\":{}}}}]", "preview_open", "popupDownloads")
+    assert engine_property("[{\"name\":\"preview_open\",\"inputSchema\":{\"properties\":{\"popupDownloads\":{}}}}]", "preview_open", "popupDownloads")
+}
+
+/// Optional features are read from the advertised schema, never inferred from a version.
+pub fn engine_features(json: str) -> (bool, bool) {
+    let fill = false
+    let locator = false
+    try {
+        let c = std.json.Cursor.new(std.bytes.of_str(json).view_of())
+        loop {
+            match c.next_elem()? {
+                .None => break,
+                .Some(tool) => {
+                    let name = tool.str_or("name", "")?
+                    if tool.get_field("inputSchema")? is .Some(schema) {
+                        if schema.get_field("properties")? is .Some(props) {
+                            if name == "preview_evaluate" { locator = props.get_field("locator")?.is_some() }
+                            if name == "preview_act" {
+                                if props.get_field("action")? is .Some(action) {
+                                    if action.get_field("enum")? is .Some(values) {
+                                        loop {
+                                            match values.next_elem()? {
+                                                .None => break,
+                                                .Some(v) => { if v.as_str()? == "fill" { fill = true } },
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                },
+            }
+        }
+    } catch { std.json.Bad { .. } => { fill = false; locator = false } }
+    (fill, locator)
+}
+
+pub fn engine_identity_guard(json: str) -> bool {
+    let supported = try {
+        let tools = std.json.Cursor.new(std.bytes.of_str(json).view_of())
+        let found = false
+        loop {
+            match tools.next_elem()? {
+                .None => break,
+                .Some(tool) => {
+                    if tool.str_or("name", "")? == "preview_act" {
+                        if tool.get_field("inputSchema")? is .Some(schema) {
+                            if schema.get_field("properties")? is .Some(props) {
+                                found = props.get_field("expected_role")?.is_some() && props.get_field("expected_name")?.is_some()
+                            }
+                        }
+                    }
+                },
+            }
+        }
+        found
+    } catch { std.json.Bad { .. } => false }
+    supported
+}
+
+test "identity guard requires both schema fields" {
+    assert !engine_identity_guard("[]")
+    assert !engine_identity_guard("[{\"name\":\"preview_act\",\"inputSchema\":{\"properties\":{\"expected_role\":{}}}}]")
+    assert engine_identity_guard("[{\"name\":\"preview_act\",\"inputSchema\":{\"properties\":{\"expected_role\":{},\"expected_name\":{}}}}]")
+}
+
+/// Runs `dormer list` and checks the required web tools (ADR-0011).
+pub fn probe_engine() -> Probe needs { std.sys.Process } {
+    let cmd = std.sys.command("dormer")
+    std.sys.arg(mut cmd, "list")
+    std.sys.timeout(mut cmd, 10_000_000_000)
+    let ran: Option<std.sys.Output> = try {
+        .Some(std.sys.Process.run_status(cmd)?)
+    } catch {
+        std.sys.IoError { .. } => .None,
+    }
+    match ran {
+        .None => Probe { ok: false, code: "engine_unavailable", message: "cannot run `dormer`; install Dormer and put `dormer` on PATH", fill: false, evaluate_locator: false, identity_guard: false, popup_downloads: false, schema: "" },
+        .Some(out) => probe_output(out),
+    }
+}
+
+fn probe_output(out: std.sys.Output) -> Probe {
+    if out.timed_out {
+        return Probe { ok: false, code: "engine_unavailable", message: "`dormer list` did not finish within 10s", fill: false, evaluate_locator: false, identity_guard: false, popup_downloads: false, schema: "" }
+    }
+    let exited_ok = match out.status {
+        .Code { code } => code == 0,
+        _ => false,
+    }
+    if !exited_ok {
+        return Probe { ok: false, code: "engine_unavailable", message: "`dormer list` failed; run `dormer list` to inspect the installed Dormer", fill: false, evaluate_locator: false, identity_guard: false, popup_downloads: false, schema: "" }
+    }
+    match missing_web_tools(out.stdout.clone()) {
+        .None => Probe { ok: false, code: "engine_unavailable", message: "`dormer list` did not return a JSON array of tools", fill: false, evaluate_locator: false, identity_guard: false, popup_downloads: false, schema: "" },
+        .Some(missing) => {
+            if missing.len() == 0 {
+                let features = engine_features(out.stdout.clone())
+                return Probe { ok: true, code: "", message: "", fill: features.0, evaluate_locator: features.1, identity_guard: engine_identity_guard(out.stdout.clone()), popup_downloads: engine_property(out.stdout.clone(), "preview_open", "popupDownloads") || engine_property(out.stdout.clone(), "preview_open", "inheritDownloads"), schema: out.stdout.clone() }
+            }
+            let msg = "engine is missing required web tools: "
+            for i in 0..missing.len() {
+                if i > 0 {
+                    msg.push(", ")
+                }
+                msg.push(missing[i].clone())
+            }
+            msg.push(" (upgrade Dormer; run `dormer list` to inspect)")
+            Probe { ok: false, code: "engine_unavailable", message: msg, fill: false, evaluate_locator: false, identity_guard: false, popup_downloads: false, schema: "" }
+        },
+    }
+}
+
+test "optional engine features follow schema rather than tool names" {
+    assert engine_features("[]") == (false, false)
+    assert engine_features("[{\"name\":\"preview_act\",\"inputSchema\":{\"properties\":{\"action\":{\"enum\":[\"click\",\"type\"]}}}},{\"name\":\"preview_evaluate\",\"inputSchema\":{\"properties\":{\"expression\":{}}}}]") == (false, false)
+    assert engine_features("[{\"name\":\"preview_act\",\"inputSchema\":{\"properties\":{\"action\":{\"enum\":[\"type\",\"fill\"]}}}},{\"name\":\"preview_evaluate\",\"inputSchema\":{\"properties\":{\"locator\":{}}}}]") == (true, true)
+}
+
+test "envelope is one line of tagged json" {
+    let line = build_envelope(7, "preview_open", "{\"url\":\"about:blank\"}")
+    assert line.ends_with("}\n")
+    assert line.starts_with("{\"v\":2,\"id\":7,\"name\":\"preview_open\",\"arguments\":{\"url\":\"about:blank\"}}\n")
+}
+
+test "engine refusal is safe to retry but other failures are uncertain" {
+    let rejected = parse_engine_reply("{\"v\":2,\"id\":1,\"result\":{\"code\":\"occluded_target\",\"error\":\"Covered\",\"outcome\":\"rejected\"}}")
+    assert !rejected.ok
+    assert rejected.effect == "none"
+    let uncertain = parse_engine_reply("{\"v\":2,\"id\":1,\"result\":{\"code\":\"future_code\",\"error\":\"Unknown result\"}}")
+    assert uncertain.code == "future_code"
+    assert uncertain.effect == "unknown"
+    assert exit_code_for(uncertain.code) == 4
+    assert parse_engine_reply("bad json").effect == "unknown"
+}
+
+test "engine reply parses success and failure" {
+    let ok = parse_engine_reply("{\"v\":2,\"id\":1,\"result\":{\"url\":\"about:blank\",\"tabId\":\"default\"}}")
+    assert ok.ok
+    assert ok.data == "{\"url\":\"about:blank\",\"tabId\":\"default\"}"
+    let bad = parse_engine_reply("{\"v\":2,\"id\":1,\"result\":{\"error\":\"No tab\",\"code\":\"unknown_tab\"}}")
+    assert !bad.ok
+    assert bad.code == "unknown_tab"
+    assert bad.message == "No tab"
+    let malformed = parse_engine_reply("not json")
+    assert !malformed.ok
+    assert malformed.code == "malformed_reply"
+}
+
+test "incoming id is read from the line, not the position" {
+    let a: Option<u64> = try { parse_incoming_id("{\"v\":2,\"id\":12,\"result\":{}}")? } catch { std.json.Bad { .. } => .None }
+    assert a is .Some(12)
+    let b: Option<u64> = try { parse_incoming_id("{\"v\":2,\"id\":3,\"result\":{}}")? } catch { std.json.Bad { .. } => .None }
+    assert b is .Some(3)
+    let c: Option<u64> = try { parse_incoming_id("junk")? } catch { std.json.Bad { .. } => .None }
+    assert c is .None
+}
+
+fn list_json(tools: Vec<(str, str)>) -> str {
+    let out = ""
+    out.push("[")
+    for i in 0..tools.len() {
+        if i > 0 {
+            out.push(",")
+        }
+        out.push("{\"_meta\":{\"version\":2,\"capability\":\"")
+        out.push(tools[i].1.clone())
+        out.push("\"},\"name\":\"")
+        out.push(tools[i].0.clone())
+        out.push("\"}")
+    }
+    out.push("]")
+    out
+}
+
+fn full_tool_list() -> Vec<(str, str)> {
+    let tools: Vec<(str, str)> = []
+    let req = required_web_tools()
+    for i in 0..req.len() {
+        tools.push((req[i].clone(), if req[i] == "scene_query" { "scene".clone() } else { "web".clone() }))
+    }
+    tools.push(("media_probe".clone(), "media".clone()))
+    tools.push(("film_frames".clone(), "media".clone()))
+    tools.push(("media_transcode".clone(), "media".clone()))
+    tools.push(("image_thumbnails".clone(), "media".clone()))
+    tools
+}
+
+test "ADR0018 probe requires web tools plus scene_query" {
+    assert required_web_tools().len() == 21
+    assert list_json(full_tool_list()).len() > 0
+    let missing = missing_web_tools(list_json(full_tool_list()))
+    assert missing is .Some(v) && v.len() == 0
+}
+
+test "probe names every missing web tool" {
+    let tools: Vec<(str, str)> = []
+    let all = full_tool_list()
+    for i in 0..all.len() {
+        if all[i].0 != "preview_wait_for" && all[i].0 != "preview_act" {
+            tools.push((all[i].0.clone(), all[i].1.clone()))
+        }
+    }
+    match missing_web_tools(list_json(tools)) {
+        .Some(v) => {
+            assert v.len() == 2
+            assert v.contains("preview_wait_for")
+            assert v.contains("preview_act")
+        },
+        .None => assert false,
+    }
+}
+
+test "a required tool under another capability counts as missing" {
+    let tools: Vec<(str, str)> = []
+    let all = full_tool_list()
+    for i in 0..all.len() {
+        if all[i].0 == "preview_snapshot" {
+            tools.push((all[i].0.clone(), "media".clone()))
+        } else {
+            tools.push((all[i].0.clone(), all[i].1.clone()))
+        }
+    }
+    match missing_web_tools(list_json(tools)) {
+        .Some(v) => {
+            assert v.len() == 1
+            assert v[0] == "preview_snapshot"
+        },
+        .None => assert false,
+    }
+}
+
+test "probe rejects output that is not a tool array" {
+    assert missing_web_tools("not json").is_none()
+    assert missing_web_tools("{\"tools\":[]}").is_none()
+}

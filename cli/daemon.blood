@@ -1,0 +1,1764 @@
+namespace bkit
+
+/// One listening session: owns the engine child and the tab list.
+///
+/// The ref table per tab arrives in ticket 03; `tab` and `tabs` are the daemon's own model
+/// (ADR-0007): tab names double as engine `tabId`s.
+pub struct Session {
+    name: str,
+    root: str,
+    last_url: str,
+    opened: bool,
+    engine: core.Engine,
+    store: std.sync.Shared<std.sync.Mutex<SessionStore>>,
+    fill_supported: bool,
+    identity_guard: bool,
+    evaluate_locator: bool,
+    schema: str,
+    evidence: std.sync.Shared<std.sync.Mutex<Vec<EvidenceTrack>>>,
+    tab: str,
+    tabs: Vec<str>,
+    refs: core.RefTable,
+    pub report_seen: Vec<core.ReportSeen>,
+    secrets: std.sync.Shared<std.sync.Mutex<Vec<str>>>,
+    storage_mode: std.sync.Shared<std.sync.Mutex<u8>>,
+    engine_dead: bool,
+    last_active_ns: u64,
+}
+
+/// One snapshot round trip: engine payload, parsed elements and their freshly assigned refs.
+struct SnapshotOutcome {
+    ok: bool,
+    code: str,
+    message: str,
+    data: str,
+    els: Vec<core.Element>,
+    labels: Vec<str>,
+    rows: Vec<core.PageRow>,
+    truncated: bool,
+}
+
+/// Kills the engine and releases the session.
+pub fn Session.stop(move s: Session) -> str needs { std.sys.Poll, std.sys.Fs, std.sys.Process, std.sys.Clock } {
+    evidence_finish(mut s)
+    if !s.engine_dead {
+        for tab in s.tabs {
+            let pairs: Vec<(str, str)> = []
+            put_str(mut pairs, "tabId", tab.clone())
+            let _ = core.Engine.call(mut s.engine, "preview_close", obj(pairs), 1000)
+        }
+    }
+    let unshared = std.sync.Shared.with_mutex(s.storage_mode) { mut mode => mode == 2 }
+    let remaining = std.sync.Shared.with_mutex(s.store) { mut store =>
+        if unshared { store_abandon_profile(mut store) }
+        store_shutdown(mut store, mut s.engine)
+    }
+    std.sync.Shared.release_mutex(move s.store)
+    std.sync.Shared.release_mutex(move s.secrets)
+    std.sync.Shared.release_mutex(move s.storage_mode)
+    std.sync.Shared.release_mutex(move s.evidence)
+    core.Engine.stop(move s.engine)
+    remaining
+}
+
+/// One request's reply plus whether the daemon should stop after sending it.
+struct Handled {
+    line: str,
+    stop: bool,
+}
+
+fn daemon_fail(code: str, message: str) needs { std.sys.Stdio } {
+    let msg = "bkit: "
+    msg.push(code.clone())
+    msg.push(": ")
+    msg.push(message.clone())
+    std.sys.Stdio.eprintln(msg)
+}
+
+/// Idle shutdown limit: 30 minutes, optionally overridden by `BKIT_IDLE_MS` for tests.
+pub fn idle_limit_ns() -> u64 needs { std.sys.Env } {
+    match std.sys.Env.var_non_empty("BKIT_IDLE_MS") {
+        .Some(text) => {
+            let parsed: Option<u64> = try {
+                .Some(std.num.parse_u64(text)?)
+            } catch {
+                std.Malformed { .. } => .None,
+                std.Overflow { .. } => .None,
+            }
+            match parsed {
+                .Some(ms) => if ms > 0 { ms * 1_000_000 } else { core.IDLE_NS },
+                .None => core.IDLE_NS,
+            }
+        },
+        .None => core.IDLE_NS,
+    }
+}
+
+/// Runs the session daemon for `name` on state root `root`; returns the process exit code.
+pub fn serve(root: str, name: str) -> u8 needs { std.tasks.Tasks, std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Poll, std.sys.Net, std.sys.Unix, std.sys.Env, std.sys.Stdio } {
+    let parent = root.clone()
+    parent.push("/sessions")
+    let made_parent: bool = try {
+        std.sys.Fs.make_dir_all(parent)?
+        true
+    } catch {
+        std.sys.IoError { .. } => false,
+    }
+    if !made_parent {
+        daemon_fail("internal", "cannot create the session state directory")
+        return 1
+    }
+    let dir = core.session_dir(root, name)
+    try {
+        std.sys.Fs.create_dir_mode(dir.clone(), 448)?
+    } catch {
+        std.sys.IoError { .. } => (),
+    }
+    let sock = core.socket_path(root, name)
+    let lock = core.lock_path(root, name)
+    let pid_file = core.pid_path(root, name)
+    let lock_fd: std.os.Fd = try {
+        std.sys.Fs.open_mode_os(std.path.OsPath.from_str(lock.clone()), std.sys.OpenHow.ReadWriteCreate, 384)?
+    } catch {
+        std.sys.IoError { .. } => {
+            daemon_fail("internal", "cannot open the session lock file")
+            return 1
+        },
+    }
+    let held: bool = try {
+        std.sys.Fs.lock(lock_fd, std.os.FlockMode.ExclusiveNonBlocking)?
+        true
+    } catch {
+        std.sys.IoError { .. } => false,
+    }
+    if !held {
+        // Another daemon already holds this session.
+        std.sys.Fs.close_quiet(move lock_fd)
+        return 0
+    }
+    // Under the lock: anything left here is from a dead daemon and safe to replace.
+    try {
+        std.sys.Fs.remove(sock.clone())?
+    } catch {
+        std.sys.IoError { .. } => (),
+    }
+    try {
+        std.sys.Fs.remove(pid_file.clone())?
+    } catch {
+        std.sys.IoError { .. } => (),
+    }
+    let probe = core.probe_engine()
+    if !probe.ok {
+        daemon_fail(probe.code.clone(), probe.message.clone())
+        std.sys.Fs.close_quiet(move lock_fd)
+        return 1
+    }
+    let started: Option<core.Engine> = try {
+        .Some(core.Engine.start("dormer")?)
+    } catch {
+        std.sys.IoError { .. } => .None,
+    }
+    let dead_engine = started ?? {
+        daemon_fail("engine_unavailable", "cannot start `dormer session`; install Dormer and put `dormer` on PATH")
+        try { std.sys.Fs.remove(sock.clone())? } catch { std.sys.IoError { .. } => () }
+        std.sys.Fs.close_quiet(move lock_fd)
+        return 1
+    }
+    let engine = dead_engine
+    let pid_text = ""
+    pid_text.push_u64(std.sys.Process.pid().to_u64())
+    try {
+        std.sys.write_text(pid_file.clone(), pid_text)?
+    } catch {
+        std.sys.IoError { .. } => (),
+    }
+    let listener: std.os.Fd = try {
+        std.sys.Unix.listen(sock.clone(), 64)?
+    } catch {
+        std.sys.IoError { .. } => {
+            daemon_fail("internal", "cannot listen on the session socket")
+            core.Engine.stop(move engine)
+            try { std.sys.Fs.remove(pid_file.clone())? } catch { std.sys.IoError { .. } => () }
+            std.sys.Fs.close_quiet(move lock_fd)
+            return 1
+        },
+    }
+    let listener_raw = std.os.into_raw(move listener)
+    // ADR-0007 asks for 0600 on the socket. `fchmod` needs an FFI symbol in `package.blood`,
+    // which is not worth it: the socket already lives inside a 0700 session directory, so no
+    // other user can reach the path at all. Documented in ADR-0007's amendment.
+    let idle_ns = idle_limit_ns()
+    let session_store = SessionStore.new(root.clone(), name.clone())
+    session_store.popup_downloads = probe.popup_downloads
+    session_store.login_supported = core.engine_property(probe.schema.clone(), "preview_cookies", "allowAny") && core.engine_property(probe.schema.clone(), "preview_set_cookies", "allowAny") && core.engine_property(probe.schema.clone(), "preview_storage", "entries")
+    let sess = Session {
+        name: name.clone(),
+        root: root.clone(),
+        last_url: "".clone(),
+        opened: false,
+        engine: engine,
+        store: std.sync.Shared.new_mutex(session_store),
+        fill_supported: probe.fill,
+        identity_guard: probe.identity_guard,
+        evaluate_locator: probe.evaluate_locator,
+        schema: probe.schema.clone(),
+        evidence: std.sync.Shared.new_mutex(Vec.new<EvidenceTrack>()),
+        tab: "".clone(),
+        tabs: [],
+        refs: core.RefTable.new(),
+        report_seen: [],
+        secrets: std.sync.Shared.new_mutex(Vec.new<str>()),
+        storage_mode: std.sync.Shared.new_mutex(0u8),
+        engine_dead: false,
+        last_active_ns: std.sys.Clock.now(),
+    }
+    let note = core.session_dir(root, name)
+    note.push("/last-exit")
+    try { std.sys.Fs.remove(note)? } catch { std.sys.IoError { .. } => () }
+    let stopped = run_loop(move sess, listener_raw, idle_ns)
+    cleanup_output_files(core.session_dir(root.clone(), name.clone()))
+    try { std.sys.Fs.remove(sock.clone())? } catch { std.sys.IoError { .. } => () }
+    try { std.sys.Fs.remove(pid_file.clone())? } catch { std.sys.IoError { .. } => () }
+    std.sys.Fs.close_quiet(move lock_fd)
+    if stopped.0 >= 0 {
+        write_line_raw(stopped.0, if stopped.1.len() == 0 { core.ok_line(std.bytes.of_str("{\"stopped\":true}").view_of()) } else { core.err_line("operation_failed", stopped.1.clone()) })
+        std.sys.Net.close_quiet(std.os.from_raw(stopped.0))
+    }
+    0
+}
+
+fn run_loop(move s: Session, raw: i32, idle_ns: u64) -> (i32, str) needs { std.tasks.Tasks, std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Poll, std.sys.Net, std.sys.Unix } {
+    let opened: Option<std.sys.Poller> = try {
+        .Some(std.sys.Poll.open()?)
+    } catch {
+        std.sys.IoError { .. } => .None,
+    }
+    match opened {
+        .None => {
+            std.sys.Net.close_quiet(std.os.from_raw(raw))
+            (-1, Session.stop(move s))
+        },
+        .Some(queue) => serve_threaded(move s, raw, idle_ns, mut queue),
+    }
+}
+
+/// PINNED buffers browser events until preview_events drains them.
+fn drain_store_events(mut s: Session) needs { std.sys.Poll, std.sys.Fs, std.sys.Process, std.sys.Clock } {
+    std.sync.Shared.with_mutex(s.store) { mut store => store.event_error = "" }
+    let tabs = s.tabs.clone()
+    drain_tab_events_accum(mut s, tabs)
+}
+fn drain_tab_events(mut s: Session, tabs: Vec<str>) needs { std.sys.Poll, std.sys.Fs, std.sys.Process, std.sys.Clock } {
+    std.sync.Shared.with_mutex(s.store) { mut store => store.event_error = "" }
+    drain_tab_events_accum(mut s, tabs)
+}
+fn drain_tab_events_accum(mut s: Session, tabs: Vec<str>) needs { std.sys.Poll, std.sys.Fs, std.sys.Process, std.sys.Clock } {
+    for tab in tabs {
+        let pairs: Vec<(str, str)> = []
+        put_str(mut pairs, "tabId", tab.clone())
+        match core.Engine.call(mut s.engine, "preview_events", obj(pairs), 500) {
+            .Got { reply } => {
+                if reply.ok {
+                    let popups = std.sync.Shared.with_mutex(s.store) { mut store => store_events(mut store, reply.data.clone()) }
+                    for popup in popups { if !s.tabs.contains(popup.clone()) { s.tabs.push(popup.clone()) } }
+                } else {
+                    std.sync.Shared.with_mutex(s.store) { mut store => store.event_error = "Engine could not drain browser events; popup and download state may be incomplete" }
+                }
+            },
+            .Dead => { s.engine_dead = true; return },
+            .TimedOut => { std.sync.Shared.with_mutex(s.store) { mut store => store.event_error = "Browser event drain timed out; popup and download state may be incomplete" } },
+        }
+    }
+}
+
+fn with_unshared_login(data: str) -> str {
+    if !data.ends_with("}") { return data.clone() }
+    let out = data[0..data.len() - 1].clone()
+    out.push(",\"shared_login\":false}")
+    out
+}
+
+/// The exact pinned refusal occurs before any tab or profile was loaded.
+fn session_open(mut s: Session, pairs: Vec<(str, str)>, persistent: bool, budget: u64) -> core.Reply needs { std.sys.Process, std.sys.Clock, std.sys.Poll } {
+    std.sync.Shared.with_mutex(s.storage_mode) { mut mode =>
+        let arguments = pairs.clone()
+        if mode == 2 {
+            if persistent { return core.Reply { ok: false, code: "connect_failed", message: "Persistent login cannot be opened: sandbox blocks WebKit storage", data: "{}", effect: "none", next: "", joined: false, tabs: -1, report: "" } }
+            arguments = without_profile(arguments)
+        }
+        let started = std.sys.Clock.now()
+        let result = core.Engine.call(mut s.engine, "preview_open", obj(open_timeout_arguments(arguments.clone(), budget)), budget)
+        let reply = match result {
+            .Got { reply } => reply,
+            .Dead => { s.engine_dead = true; return core.Reply { ok: false, code: "engine_unavailable", message: "Engine process exited", data: "{}", effect: "unknown", next: "", joined: false, tabs: -1, report: "" } },
+            .TimedOut => return core.Reply { ok: false, code: "timeout", message: "Open timed out while waiting for profile storage; no session storage choice was made", data: "{}", effect: "unknown", next: "", joined: false, tabs: -1, report: "" },
+        }
+        if reply.ok { if mode == 0 { mode = 1 }; return reply }
+        if mode == 0 && reply.code == "operation_failed" && reply.message == "Cannot lock the profile" && arguments_have_profile(arguments) {
+            let status_pairs: Vec<(str, str)> = []
+            for pair in arguments { if pair.0 == "tabId" { status_pairs.push(pair.clone()) } }
+            let missing = match core.Engine.call(mut s.engine, "preview_status", obj(status_pairs), 1000) {
+                .Got { reply: status } => !status.ok && status.code == "unknown_tab",
+                _ => false,
+            }
+            if !missing { return reply }
+            if persistent { return core.Reply { ok: false, code: "connect_failed", message: "Persistent login cannot be opened: sandbox blocks WebKit storage", data: "{}", effect: "none", next: "", joined: false, tabs: -1, report: "" } }
+            mode = 2
+            let remaining = core.remaining_ms(budget, core.elapsed_ms(started, std.sys.Clock.now()))
+            if budget > 0 && remaining < core.MIN_BUDGET_MS { return core.Reply { ok: false, code: "timeout", message: "Open budget expired before isolated fallback", data: "{}", effect: "none", next: "", joined: false, tabs: -1, report: "" } }
+            match core.Engine.call(mut s.engine, "preview_open", obj(open_timeout_arguments(without_profile(arguments), remaining)), remaining) {
+                .Got { reply } => reply,
+                .Dead => { s.engine_dead = true; core.Reply { ok: false, code: "engine_unavailable", message: "Engine process exited", data: "{}", effect: "unknown", next: "", joined: false, tabs: -1, report: "" } },
+                .TimedOut => core.Reply { ok: false, code: "timeout", message: "Open result is unknown; inspect the page before repeating", data: "{}", effect: "unknown", next: "", joined: false, tabs: -1, report: "" },
+            }
+        } else { reply }
+    }
+}
+fn open_timeout_arguments(pairs: Vec<(str, str)>, remaining: u64) -> Vec<(str, str)> {
+    let out: Vec<(str, str)> = []
+    for pair in pairs { if pair.0 != "timeoutMs" { out.push(pair.clone()) } }
+    let timeout = ""
+    timeout.push_u64(core.engine_timeout_ms(remaining))
+    out.push(("timeoutMs".clone(), timeout))
+    out
+}
+
+test "session open sends clamped remaining engine timeout including fallback" {
+    let pairs: Vec<(str, str)> = [("tabId".clone(), q("t2")), ("timeoutMs".clone(), "999999".clone())]
+    assert obj(open_timeout_arguments(pairs, 15000)) == "{\"tabId\":\"t2\",\"timeoutMs\":15000}"
+    assert obj(open_timeout_arguments(pairs, 5000)).contains("\"timeoutMs\":5000")
+    assert obj(open_timeout_arguments(pairs, 90000)).contains("\"timeoutMs\":60000")
+    assert obj(open_timeout_arguments(pairs, 0)).contains("\"timeoutMs\":60000")
+    assert obj(open_timeout_arguments(pairs, 4800)).contains("\"timeoutMs\":4800")
+}
+
+fn arguments_have_profile(pairs: Vec<(str, str)>) -> bool {
+    for pair in pairs { if pair.0 == "profile" { return true } }
+    false
+}
+fn without_profile(pairs: Vec<(str, str)>) -> Vec<(str, str)> {
+    let out: Vec<(str, str)> = []
+    for pair in pairs { if pair.0 != "profile" { out.push(pair.clone()) } }
+    out
+}
+test "sandbox fallback strips only profile and never broadens in-use errors" {
+    let pairs: Vec<(str, str)> = [("profile".clone(), q("uuid")), ("url".clone(), q("about:blank"))]
+    assert arguments_have_profile(pairs)
+    assert !arguments_have_profile(without_profile(pairs))
+    assert obj(without_profile(pairs)) == "{\"url\":\"about:blank\"}"
+}
+
+fn redact_session_reply(s: Session, line: str) -> str {
+    std.sync.Shared.with_mutex(s.secrets) { mut secrets => core.redact_reply_json(line.clone(), secrets) }
+}
+
+/// Longest request line the daemon will buffer before rejecting the client.
+const MAX_REQUEST_BYTES: u64 = 1_048_576
+
+/// How long a connected client may take to send its request line before the daemon drops it.
+/// Without this the daemon blocks forever on a peer that connects and never writes, wedging
+/// every later command in the listen backlog.
+const CLIENT_READ_TIMEOUT_NS: u64 = 5_000_000_000
+
+/// Reads one newline-terminated request line from a connected client, bounded in both size and
+/// time. Returns `""` when the peer sends nothing usable before the deadline.
+fn read_line_raw(fd: i32, timeout_ns: u64) -> str needs { std.sys.Net, std.sys.Poll, std.sys.Clock } {
+    let buf = std.bytes.Bytes.with_capacity(1024)
+    let chunk = std.bytes.Bytes.with_capacity(4096)
+    let opened: Option<std.sys.Poller> = try {
+        .Some(std.sys.Poll.open()?)
+    } catch {
+        std.sys.IoError { .. } => .None,
+    }
+    let poller = opened ?? {
+        return "".clone()
+    }
+    let registered: bool = try {
+        std.sys.Poll.register(mut poller, fd, std.sys.Token { raw: 1 }, std.sys.Interest.of(.Readable))?
+        true
+    } catch {
+        std.sys.IoError { .. } => false,
+    }
+    if !registered {
+        std.sys.Poll.close(mut poller) ?? ()
+        return "".clone()
+    }
+    let deadline = std.sys.Clock.now() + timeout_ns
+    loop {
+        let now = std.sys.Clock.now()
+        if now >= deadline {
+            break
+        }
+        let ready = Vec.with_capacity(std.sys.POLL_BATCH)
+        let woke: u64 = try {
+            std.sys.Poll.wait(mut poller, mut ready, .Some(deadline - now))?
+        } catch {
+            std.sys.IoError { .. } => 0,
+        }
+        if woke == 0 {
+            continue
+        }
+        chunk.clear()
+        let f = std.os.from_raw(fd)
+        let n: u64 = try {
+            std.sys.Net.recv_upto(f, mut chunk, 4096)?
+        } catch {
+            std.sys.IoError { .. } => 0,
+        }
+        let _ = std.os.into_raw(move f)
+        if n == 0 {
+            break
+        }
+        buf.push_bytes(chunk.view_of())
+        if buf.len() > MAX_REQUEST_BYTES {
+            break
+        }
+        if std.bytes.find_byte(buf, 0, buf.len(), '\n') < buf.len() {
+            break
+        }
+    }
+    std.sys.Poll.deregister(mut poller, fd) ?? ()
+    std.sys.Poll.close(mut poller) ?? ()
+    (std.bytes.to_str(buf.view_of()) ?? "").clone()
+}
+
+fn write_line_raw(fd: i32, text: str) needs { std.sys.Net } {
+    let tx = std.bytes.Bytes.with_capacity(text.len() + 1)
+    tx.push_str(text)
+    tx.push_byte('\n')
+    let f = std.os.from_raw(fd)
+    try {
+        std.sys.Net.send(f, tx.view_of())?
+    } catch {
+        std.sys.IoError { .. } => (),
+    }
+    let _ = std.os.into_raw(move f)
+}
+
+/// Escapes `s` as a JSON string literal, quotes included.
+pub fn q(s: str) -> str {
+    let out = std.bytes.Bytes.with_capacity(s.len() + 8)
+    std.json.push_str(mut out, s)
+    (std.bytes.to_str(out.view_of()) ?? "\"\"").clone()
+}
+
+fn obj(pairs: Vec<(str, str)>) -> str {
+    let out = ""
+    out.push("{")
+    for i in 0..pairs.len() {
+        if i > 0 {
+            out.push(",")
+        }
+        out.push(q(pairs[i].0.clone()))
+        out.push(":")
+        out.push(pairs[i].1.clone())
+    }
+    out.push("}")
+    out
+}
+
+fn put_str(mut pairs: Vec<(str, str)>, key: str, value: str) {
+    if value.len() > 0 {
+        pairs.push((key.clone(), q(value)))
+    }
+}
+
+fn put_int(mut pairs: Vec<(str, str)>, key: str, value: i64) {
+    if value != 0 {
+        let text = ""
+        text.push_i64(value)
+        pairs.push((key.clone(), text.clone()))
+    }
+}
+
+fn ok_data_line(data: str) -> str {
+    core.ok_line(std.bytes.of_str(data).view_of())
+}
+
+fn handled_err(code: str, message: str) -> Handled {
+    handled_reply(core.Reply { ok: false, code: code.clone(), message: message.clone(), data: "{}", effect: "none", next: "", joined: false, tabs: -1, report: "" })
+}
+
+fn handled_reply(reply: core.Reply) -> Handled {
+    Handled { line: core.reply_line(reply), stop: false }
+}
+
+fn tab_reply(data: str, joined: bool, tabs: u64) -> Handled {
+    handled_reply(core.Reply { ok: true, code: "", message: "", data: data.clone(), effect: "", next: "", joined, tabs: tabs.to_i64(), report: "" })
+}
+
+/// URL retained for diagnostics excludes query and fragment data.
+pub fn diagnostic_url(url: str) -> str {
+    let query = url.find("?") ?? url.len()
+    let fragment = url.find("#") ?? url.len()
+    let end = if query < fragment { query } else { fragment }
+    url[0..end].clone()
+}
+
+fn remember_url(mut s: Session, data: str) {
+    let url = json_string_field(data, "url")
+    if url.len() > 0 {
+        std.sync.Shared.with_mutex(s.store) { mut store => login_record_origin(mut store, url.clone()) }
+        s.last_url = diagnostic_url(url)
+    }
+}
+
+fn json_string_field(data: str, key: str) -> str {
+    try {
+        let c = std.json.Cursor.new(std.bytes.of_str(data).view_of())
+        c.str_or(key, "")?.clone()
+    } catch { std.json.Bad { .. } => "".clone() }
+}
+
+fn required_json_text(data: str, key: str) -> Option<str> {
+    try {
+        let c = std.json.Cursor.new(std.bytes.of_str(data).view_of())
+        .Some((c.get_field(key)? ?? c).as_str()?.clone())
+    } catch { std.json.Bad { .. } => .None }
+}
+
+fn parse_page_slice(value: str) -> Option<(bool, str, u64, u64)> {
+    try {
+        let c = std.json.Cursor.new(std.bytes.of_str(value).view_of())
+        if c.bool_or("secret", false)? { .Some((true, "".clone(), 0, 0)) } else {
+            .Some((false, (c.get_field("text")? ?? c).as_str()?.clone(), (c.get_field("next")? ?? c).as_u64()?, (c.get_field("total")? ?? c).as_u64()?))
+        }
+    } catch { std.json.Bad { .. } => .None }
+}
+
+test "page text and slices reject missing data instead of reporting empty text" {
+    assert required_json_text("{}", "text").is_none()
+    assert required_json_text("{\"text\":false}", "text").is_none()
+    assert required_json_text("{\"text\":\"\"}", "text").is_some()
+    assert parse_page_slice("{}").is_none()
+    assert parse_page_slice("{\"text\":\"\"}").is_none()
+    assert parse_page_slice("{\"text\":\"\",\"next\":0,\"total\":0}").is_some()
+    assert parse_page_slice("{\"secret\":true}").is_some()
+}
+
+pub fn blank_navigation(requested: str, data: str) -> bool {
+    if requested.len() == 0 || requested == "about:blank" { return false }
+    match required_json_text(data, "url") {
+        .Some(url) => url == "about:blank",
+        .None => true,
+    }
+}
+
+/// `{"text":"..."}` reply carrying formatted snapshot/find lines.
+fn text_wrapper(text: str) -> str {
+    let out = std.bytes.Bytes.with_capacity(text.len() + 16)
+    out.push_str("{\"text\":")
+    std.json.push_str(mut out, text)
+    out.push_str("}")
+    std.bytes.to_str(out.view_of()) ?? "{\"text\":\"\"}"
+}
+
+/// Raw JSON text of one top-level field of `data`, or `""` when absent/bad.
+fn json_raw_field(data: str, key: str) -> str {
+    let out: Option<str> = try {
+        let c = std.json.Cursor.new(std.bytes.of_str(data).view_of())
+        let found: Option<std.json.Cursor> = c.get_field(key)?
+        match found {
+            .Some(v) => .Some((std.bytes.to_str(v.raw() ?? std.bytes.of_str("null").view_of()) ?? "null").clone()),
+            .None => .None,
+        }
+    } catch {
+        std.json.Bad { .. } => .None,
+    }
+    out ?? "".clone()
+}
+
+/// Reads the tab's current status after a navigation/creation step so the printed output has a
+/// settled title (the engine's navigation reply is captured before WebKit updates it).
+fn status_after(mut s: Session, target: str, fallback: str, timeout_ms: u64) -> str needs { std.sys.Poll, std.sys.Process, std.sys.Clock } {
+    let pairs: Vec<(str, str)> = []
+    put_str(mut pairs, "tabId", target)
+    let started = std.sys.Clock.now()
+    let data = fallback.clone()
+    loop {
+        let elapsed = core.elapsed_ms(started, std.sys.Clock.now())
+        let left = core.remaining_ms(timeout_ms, elapsed)
+        if timeout_ms > 0 && left < core.MIN_BUDGET_MS { break }
+        let reply = call_tool(mut s, "status", "preview_status", pairs, false, left)
+        if !reply.ok || required_json_text(reply.data.clone(), "url").is_none() { break }
+        data = reply.data.clone()
+        // Navigation can expose the new URL before WebKit updates its title.
+        // Metadata settles independently of whether action reporting was requested.
+        if json_string_field(data.clone(), "title").len() > 0 || json_string_field(data.clone(), "url") == "about:blank" || core.elapsed_ms(started, std.sys.Clock.now()) >= 500 { break }
+        std.sys.Clock.sleep(std.time.millis(25))
+    }
+    remember_url(mut s, data.clone())
+    data
+}
+
+/// Calls `preview_snapshot` for `target`, parses the elements and assigns a fresh ref generation.
+fn snapshot_for(mut s: Session, target: str, within: str, interactive: bool, timeout_ms: u64) -> SnapshotOutcome needs { std.sys.Poll, std.sys.Process, std.sys.Clock } {
+    let max: i64 = 5000
+    let reduced = false
+    loop {
+        let pairs: Vec<(str, str)> = []
+        put_str(mut pairs, "tabId", target.clone())
+        if within.len() > 0 { put_str(mut pairs, "within", within.clone()) }
+        put_int(mut pairs, "maxNodes", max)
+        let reply = call_tool(mut s, "snapshot", "scene_query", pairs, false, timeout_ms)
+        if !reply.ok {
+            if reply.code == "operation_failed" && max > 1 && (reply.message.contains("large") || reply.message.contains("MiB") || reply.message.contains("limit") || reply.message.contains("size")) {
+                max /= 2
+                reduced = true
+                continue
+            }
+            return SnapshotOutcome { ok: false, code: reply.code.clone(), message: reply.message.clone(), data: "{}".clone(), els: [], labels: [], rows: [], truncated: false }
+        }
+        let parsed: Option<Vec<core.PageRow>> = try { .Some(core.page_rows(reply.data.clone())?) } catch { std.json.Bad { .. } => .None }
+        let rows = parsed ?? { return SnapshotOutcome { ok: false, code: "malformed_reply", message: "Engine scene could not be read; the page is not known to be empty", data: reply.data.clone(), els: [], labels: [], rows: [], truncated: false } }
+        let document = try { std.json.Cursor.new(std.bytes.of_str(reply.data.clone()).view_of()).str_or("documentId", "")? } catch { std.json.Bad { .. } => "".clone() }
+        // A scoped cross-origin frame has its own document ID. Only a root
+        // observation identifies the tab's navigation generation.
+        if within.len() == 0 { s.refs.observe_document(target.clone(), document) }
+        let els: Vec<core.Element> = []
+        let labels: Vec<str> = []
+        for i in 0..rows.len() {
+            els.push(core.Element { native: rows[i].element.native.clone(), role: rows[i].element.role.clone(), name: rows[i].element.name.clone(), tag: rows[i].element.tag.clone(), disabled: rows[i].element.disabled })
+            labels.push("".clone())
+        }
+        let truncated = reduced || (try { std.json.Cursor.new(std.bytes.of_str(reply.data.clone()).view_of()).bool_or("truncated", false)? } catch { std.json.Bad { .. } => true })
+        return SnapshotOutcome { ok: true, code: "".clone(), message: "".clone(), data: reply.data.clone(), els, labels, rows, truncated }
+    }
+}
+
+/// Sends one engine call, applying the timeout clamp and the single read-only retry.
+///
+/// `base_pairs` are the tool arguments without `timeoutMs`; `send_timeout` adds `timeoutMs`
+/// (only the tools whose schema accepts it). `budget_ms` is the client's remaining budget at
+/// request time (`0` = unlimited). With `raw_budget` (used by `wait`), `timeoutMs` is the
+/// budget exactly as the client sent it, so the engine's timer starts later than the client
+/// deadline and the client always wins (ADR-0006).
+fn call_engine(mut s: Session, op: str, tool: str, base_pairs: Vec<(str, str)>, send_timeout: bool, budget_ms: u64, raw_budget: bool) -> core.Reply needs { std.sys.Poll, std.sys.Process, std.sys.Clock } {
+    let attempts: u64 = 1
+    let started = std.sys.Clock.now()
+    loop {
+        let elapsed = core.elapsed_ms(started, std.sys.Clock.now())
+        let left = core.remaining_ms(budget_ms, elapsed)
+        let timeout_source = if raw_budget { budget_ms } else { left }
+        let eng_timeout = core.engine_timeout_ms(timeout_source)
+        let pairs: Vec<(str, str)> = []
+        for i in 0..base_pairs.len() {
+            pairs.push((base_pairs[i].0.clone(), base_pairs[i].1.clone()))
+        }
+        if send_timeout {
+            let text = ""
+            text.push_u64(eng_timeout)
+            pairs.push(("timeoutMs".clone(), text.clone()))
+        }
+        let wait_ms = if budget_ms == 0 { 0 } else { left + core.DAEMON_GRACE_MS }
+        let result = core.Engine.call(mut s.engine, tool.clone(), obj(pairs), wait_ms)
+        let elapsed_after = core.elapsed_ms(started, std.sys.Clock.now())
+        match result {
+            .Got { reply: reply } => {
+                if reply.ok {
+                    return reply
+                }
+                if core.should_retry(op.clone(), reply.code.clone(), budget_ms, elapsed_after, attempts) {
+                    attempts = attempts + 1
+                    continue()
+                }
+                return reply
+            },
+            .TimedOut => {
+                // The daemon waited longer than the client budget; the client has normally
+                // already timed out locally. Do not retry a daemon-side wait timeout.
+                return core.Reply { ok: false, code: "timeout", message: "Engine did not answer within the command budget", data: "{}", effect: "unknown", next: "", joined: false, tabs: -1, report: "" }
+            },
+            .Dead => {
+                s.engine_dead = true
+                return core.Reply { ok: false, code: "engine_unavailable", message: "Engine process exited", data: "{}", effect: "unknown", next: "", joined: false, tabs: -1, report: "" }
+            },
+        }
+    }
+}
+
+fn call_tool(mut s: Session, op: str, tool: str, base_pairs: Vec<(str, str)>, send_timeout: bool, budget_ms: u64) -> core.Reply needs { std.sys.Poll, std.sys.Process, std.sys.Clock } {
+    call_engine(mut s, op, tool, base_pairs, send_timeout, budget_ms, false)
+}
+
+/// `wait` sends the client's remaining budget as `timeoutMs` untouched (no daemon reduction).
+fn call_wait(mut s: Session, base_pairs: Vec<(str, str)>, budget_ms: u64) -> core.Reply needs { std.sys.Poll, std.sys.Process, std.sys.Clock } {
+    call_engine(mut s, "wait", "preview_wait_for", base_pairs, true, budget_ms, true)
+}
+
+/// Reads just the wire `v` field, so a wrong version is rejected before the rest is parsed.
+fn peek_wire_version(line: str) -> Option<u64> {
+    let got: Option<u64> = try {
+        let c = std.json.Cursor.new(std.bytes.of_str(line).view_of())
+        c.opt_u64("v")?
+    } catch {
+        std.json.Bad { .. } => .None,
+    }
+    got
+}
+
+/// Turns one request line into one reply line (plus daemon stop flag).
+fn handle_request_raw(mut s: Session, req_line: str) -> Handled needs { std.sys.Poll, std.sys.Fs, std.sys.Process, std.sys.Clock } {
+    let peeked = peek_wire_version(req_line.clone())
+    if peeked is .Some(v) {
+        if v != core.WIRE_VERSION {
+            let msg = "unsupported wire version "
+            msg.push_u64(v)
+            msg.push(" (this daemon speaks v")
+            msg.push_u64(core.WIRE_VERSION)
+            msg.push(")")
+            return handled_err("unsupported_version", msg)
+        }
+    }
+    let decoded: Option<core.Request> = try {
+        .Some(core.decode_request(std.bytes.of_str(req_line.clone()).view_of())?)
+    } catch {
+        std.json.Bad { .. } => .None,
+    }
+    let req = decoded ?? {
+        return handled_err("usage", "malformed request line")
+    }
+    if req.session != s.name {
+        let msg = "request session `"
+        msg.push(req.session.clone())
+        msg.push("` does not match daemon session `")
+        msg.push(s.name.clone())
+        msg.push("`")
+        return handled_err("wrong_session", msg)
+    }
+    if req.secret && req.value.len() > 0 { std.sync.Shared.with_mutex(s.secrets) { mut secrets => if !secrets.contains(req.value.clone()) { secrets.push(req.value.clone()) } } }
+    let op = req.op.clone()
+    if evidence_command(op) { return handle_evidence(mut s, req) }
+    if mock_command(op) { return handle_mock(mut s, req) }
+    if op == "upload" && !core.engine_property(s.schema.clone(), "preview_act", "paths") {
+        if req.paths.len() > 1 { return handled_err("unsupported_backend", "This engine needs preview_act.paths for multiple files; legacy uploads require a single filename within --upload-root and --lock-origin") }
+        if core.upload_name_error(req.value.clone()) is .Some(error) { return handled_err("usage", error) }
+    }
+    if op == "kill" {
+        if req.timeout_ms > 0 { return handled_err("usage", "kill does not accept --timeout") }
+        return Handled { line: ok_data_line("{\"stopped\":true}"), stop: true }
+    }
+    if op == "runner-reset" {
+        for tab in s.tabs.clone() {
+            let pairs: Vec<(str, str)> = []
+            put_str(mut pairs, "tabId", tab.clone())
+            let reply = call_tool(mut s, "close", "preview_close", pairs, false, req.timeout_ms)
+            if !reply.ok { return handled_reply(reply) }
+            close_tab(mut s, tab)
+        }
+        std.sync.Shared.with_mutex(s.store) { mut store =>
+            if store.profile.len() > 0 { store.retired_profiles.push(store.profile.clone()) }
+            store_abandon_profile(mut store)
+            store.previous_profile = ""
+            store.origins.clear()
+        }
+        let fresh = core.Request.of("open")
+        fresh.session = req.session.clone()
+        fresh.tab = "case-"
+        fresh.tab.push_u64(std.sys.Clock.now())
+        fresh.arg = "about:blank"
+        fresh.timeout_ms = req.timeout_ms
+        fresh.no_report = true
+        return handle_request(mut s, core.encode_request(fresh))
+    }
+    if op != "open" && op != "tab-new" && req.tab.len() > 0 && !s.tabs.contains(req.tab.clone()) {
+        let msg = "tab `"
+        msg.push(req.tab.clone())
+        msg.push("` is not open; run `bkit tabs`")
+        return handled_err("unknown_tab", msg)
+    }
+    if op != "open" && op != "tab-new" && op != "dialog-accept" && op != "dialog-dismiss" && op != "close" && op != "tab-close" && op != "tabs" && op != "downloads" {
+        let tab = if req.tab.len() > 0 { req.tab.clone() } else { s.tab.clone() }
+        if tab.len() > 0 {
+            drain_tab_events(mut s, [tab.clone()])
+            let pending = std.sync.Shared.with_mutex(s.store) { mut store => store_pending_dialog(store, tab) }
+            if pending.len() > 0 { return handled_err("dialog_pending", pending) }
+        }
+    }
+    if op == "open" {
+        if req.trust_localhost && !core.engine_property(s.schema.clone(), "preview_open", "trustLocalhost") { return handled_err("unsupported_backend", "This engine needs preview_open.trustLocalhost to trust local certificates") }
+        if req.hold_dialogs && !core.engine_property(s.schema.clone(), "preview_open", "holdDialogs") { return handled_err("unsupported_backend", "This engine needs preview_open.holdDialogs to hold JavaScript dialogs") }
+        if req.path.len() > 0 && req.value.len() == 0 && req.root.len() == 0 && !req.arg.starts_with("kit://app/") && !core.engine_property(s.schema.clone(), "preview_act", "paths") { return handled_err("usage", "--upload-root requires --lock-origin for this engine, except for kit://app/; a newer engine with preview_act.paths supports it without an origin lock") }
+        std.sync.Shared.with_mutex(s.store) { mut store => store.upload_root = req.path.clone() }
+        if !(std.sync.Shared.with_mutex(s.store) { mut store => store_prepare(mut store, mut s.engine, req.persistent, req.download_dir.clone()) }) { return handled_err("operation_failed", std.sync.Shared.with_mutex(s.store) { mut store => store.error.clone() }) }
+        let target = if req.tab.len() > 0 { req.tab.clone() } else { next_tab_name(s.tabs.clone()) }
+        if s.tabs.contains(target.clone()) {
+            let msg = "tab `"
+            msg.push(target.clone())
+            msg.push("` already exists; run `bkit open` without --tab to add a new tab")
+            return handled_err("usage", msg)
+        }
+        let pairs: Vec<(str, str)> = []
+        put_str(mut pairs, "url", if req.arg.len() > 0 { req.arg.clone() } else { "about:blank".clone() })
+        put_str(mut pairs, "tabId", target.clone())
+        put_int(mut pairs, "width", req.width)
+        put_int(mut pairs, "height", req.height)
+        // Absolute paths are already constrained by bkit's explicit upload-root check.
+        // The pinned engine's uploadRoot requires an origin lock even before any upload.
+        if !core.engine_property(s.schema.clone(), "preview_act", "paths") { put_str(mut pairs, "uploadRoot", req.path.clone()) }
+        put_str(mut pairs, "root", req.root.clone())
+        if req.trust_localhost { pairs.push(("trustLocalhost", "true")) }
+        if req.hold_dialogs { pairs.push(("holdDialogs", "true")) }
+        if core.engine_property(s.schema.clone(), "preview_open", "networkDetails") { pairs.push(("networkDetails", "true")) }
+        for pair in (std.sync.Shared.with_mutex(s.store) { mut store => store_open_arguments(store, if req.arg.len() > 0 { req.arg.clone() } else { "about:blank".clone() }, req.isolated) }) { pairs.push(pair.clone()) }
+        if req.value.len() > 0 {
+            // The engine's `lockOrigin` is a boolean that locks navigation/uploads to the
+            // opened URL's origin; the CLI flag carries the URL on wire v1.
+            pairs.push(("lockOrigin".clone(), "true".clone()))
+        }
+        let deadline = core.deadline_ns(std.sys.Clock.now(), req.timeout_ms)
+        let empty = core.report_empty(target.clone())
+        empty.complete = true
+        let before = core.ReportBefore { seen: empty.clone(), current: empty.clone(), ok: true }
+        let reply = session_open(mut s, pairs, req.persistent, req.timeout_ms)
+        let shared_after = std.sync.Shared.with_mutex(s.storage_mode) { mut mode => mode.clone() }
+        if shared_after == 2 && req.persistent { return handled_err("connect_failed", "Persistent login cannot be opened: sandbox blocks WebKit storage") }
+        if reply.ok {
+            let data = status_after(mut s, target.clone(), reply.data.clone(), req.timeout_ms)
+            if blank_navigation(req.arg.clone(), data.clone()) {
+                let cleanup: Vec<(str, str)> = []
+                put_str(mut cleanup, "tabId", target.clone())
+                let _ = call_tool(mut s, "close", "preview_close", cleanup, false, req.timeout_ms)
+                return handled_reply(core.Reply { ok: false, code: "navigation_failed", message: "Navigation ended at about:blank instead of the requested URL", data, effect: "unknown", next: "", joined: false, tabs: s.tabs.len().to_i64(), report: "" })
+            }
+            let joined = s.opened
+            s.opened = true
+            s.tabs.push(target.clone())
+            s.tab = target.clone()
+            let report = if req.no_report { "".clone() } else { settle_after(mut s, target.clone(), before, "opened".clone(), deadline) }
+            let settled = status_after(mut s, target, data, req.timeout_ms)
+            if shared_after == 2 {
+                settled = with_unshared_login(settled)
+                report = core.report_with_target(if report.len() > 0 { report } else { core.report_json([], "", .None, 0) }, "login: not shared between tabs (sandbox blocks WebKit storage)")
+            }
+            return handled_reply(core.Reply { ok: true, code: "", message: "", data: settled, effect: "", next: "", joined, tabs: s.tabs.len().to_i64(), report })
+        }
+        return handled_reply(reply)
+    }
+    if op == "goto" || op == "back" || op == "forward" || op == "reload" || op == "resize" {
+        let target = if req.tab.len() > 0 { req.tab.clone() } else { s.tab.clone() }
+        if target.len() == 0 {
+            return handled_err("no_tab", "no active tab; run `bkit open` or `bkit tab-new`")
+        }
+        let pairs: Vec<(str, str)> = []
+        put_str(mut pairs, "tabId", target.clone())
+        let tool = if op == "goto" {
+            "preview_navigate".clone()
+        } else if op == "back" {
+            "preview_back".clone()
+        } else if op == "forward" {
+            "preview_forward".clone()
+        } else if op == "reload" {
+            "preview_reload".clone()
+        } else {
+            "preview_resize".clone()
+        }
+        if op == "goto" {
+            put_str(mut pairs, "url", req.arg.clone())
+        }
+        if op == "resize" {
+            put_int(mut pairs, "width", req.width)
+            put_int(mut pairs, "height", req.height)
+        }
+        let send_timeout = op != "resize"
+        let deadline = core.deadline_ns(std.sys.Clock.now(), req.timeout_ms)
+        let before = if req.no_report { core.ReportBefore { seen: core.report_empty(target.clone()), current: core.report_empty(target.clone()), ok: false } } else { capture_before(mut s, target.clone(), deadline) }
+        let reply = call_tool(mut s, op.clone(), tool, pairs, send_timeout, req.timeout_ms)
+        if reply.ok {
+            let data = if op == "resize" {
+                reply.data.clone()
+            } else {
+                s.refs.invalidate(target.clone())
+                status_after(mut s, target.clone(), reply.data.clone(), req.timeout_ms)
+            }
+            if op == "goto" && blank_navigation(req.arg.clone(), data.clone()) {
+                return handled_reply(core.Reply { ok: false, code: "navigation_failed", message: "Navigation ended at about:blank instead of the requested URL", data, effect: "unknown", next: "", joined: false, tabs: -1, report: "" })
+            }
+            reply.data = data
+            if !req.no_report || !reply.ok { reply.report = settle_after(mut s, target.clone(), before, op.clone(), deadline) }
+            if op != "resize" { reply.data = status_after(mut s, target, reply.data.clone(), req.timeout_ms) }
+            return handled_reply(reply)
+        }
+        return handled_reply(reply)
+    }
+    if op == "tabs" {
+        drain_store_events(mut s)
+        let text = ""
+        for i in 0..s.tabs.len() {
+            text.push(s.tabs[i].clone())
+            if s.tabs[i] == s.tab {
+                text.push(" (current)")
+            }
+            text.push("\n")
+        }
+        let out = std.bytes.Bytes.with_capacity(s.tabs.len() * 24 + 48)
+        out.push_str("{\"tabs\":[")
+        for i in 0..s.tabs.len() {
+            if i > 0 {
+                out.push_byte(',')
+            }
+            std.json.push_str(mut out, s.tabs[i].clone())
+        }
+        out.push_str("],\"active\":")
+        std.json.push_str(mut out, s.tab.clone())
+        out.push_str(",\"text\":")
+        std.json.push_str(mut out, text.clone())
+        out.push_str("}")
+        let line = std.bytes.to_str(out.view_of()) ?? "{}"
+        return Handled { line: ok_data_line(line), stop: false }
+    }
+    if op == "tab-new" {
+        if !(std.sync.Shared.with_mutex(s.store) { mut store => store_prepare(mut store, mut s.engine, false, "") }) { return handled_err("operation_failed", std.sync.Shared.with_mutex(s.store) { mut store => store.error.clone() }) }
+        if req.tab.len() > 0 { return handled_err("usage", "tab-new does not accept --tab") }
+        let target = next_tab_new_name(s.tabs.clone())
+        let pairs: Vec<(str, str)> = []
+        let url = if req.arg.len() > 0 { req.arg.clone() } else { "about:blank".clone() }
+        put_str(mut pairs, "url", url.clone())
+        put_str(mut pairs, "tabId", target.clone())
+        for pair in (std.sync.Shared.with_mutex(s.store) { mut store => store_open_arguments(store, url.clone(), req.isolated) }) { pairs.push(pair.clone()) }
+        put_int(mut pairs, "width", req.width)
+        put_int(mut pairs, "height", req.height)
+        let deadline = core.deadline_ns(std.sys.Clock.now(), req.timeout_ms)
+        let empty = core.report_empty(target.clone())
+        empty.complete = true
+        let before = core.ReportBefore { seen: empty.clone(), current: empty.clone(), ok: true }
+        let reply = call_tool(mut s, "open", "preview_open", pairs, true, req.timeout_ms)
+        if reply.ok {
+            let data = status_after(mut s, target.clone(), reply.data.clone(), req.timeout_ms)
+            if blank_navigation(url, data.clone()) {
+                let cleanup: Vec<(str, str)> = []
+                put_str(mut cleanup, "tabId", target.clone())
+                let _ = call_tool(mut s, "close", "preview_close", cleanup, false, req.timeout_ms)
+                return handled_reply(core.Reply { ok: false, code: "navigation_failed", message: "Navigation ended at about:blank instead of the requested URL", data, effect: "unknown", next: "", joined: false, tabs: s.tabs.len().to_i64(), report: "" })
+            }
+            s.opened = true
+            s.tabs.push(target.clone())
+            s.tab = target.clone()
+            let report = if req.no_report { "".clone() } else { settle_after(mut s, target.clone(), before, "opened".clone(), deadline) }
+            let settled = status_after(mut s, target, data, req.timeout_ms)
+            return handled_reply(core.Reply { ok: true, code: "", message: "", data: settled, effect: "", next: "", joined: true, tabs: s.tabs.len().to_i64(), report })
+        }
+        return handled_reply(reply)
+    }
+    if op == "tab-select" {
+        let target = req.arg.clone()
+        if target.len() == 0 {
+            return handled_err("usage", "tab-select needs a tab ID (e.g. t1)")
+        }
+        if !s.tabs.contains(target.clone()) {
+            let msg = "tab `"
+            msg.push(target.clone())
+            msg.push("` is not open; run `bkit tabs`")
+            return handled_err("unknown_tab", msg)
+        }
+        let pairs: Vec<(str, str)> = []
+        put_str(mut pairs, "tabId", target.clone())
+        let reply = call_tool(mut s, "status", "preview_status", pairs, false, req.timeout_ms)
+        if reply.ok {
+            if required_json_text(reply.data.clone(), "url").is_none() { return handled_err("malformed_reply", "Engine tab status has no readable URL") }
+            remember_url(mut s, reply.data.clone())
+            s.tab = target
+            return Handled { line: ok_data_line(reply.data.clone()), stop: false }
+        }
+        return handled_reply(reply)
+    }
+    if op == "tab-close" {
+        if req.arg.len() > 0 && req.tab.len() > 0 { return handled_err("usage", "tab-close ID does not accept --tab") }
+        let target = if req.arg.len() > 0 {
+            req.arg.clone()
+        } else if req.tab.len() > 0 {
+            req.tab.clone()
+        } else {
+            s.tab.clone()
+        }
+        if target.len() == 0 {
+            return handled_err("no_tab", "no active tab; run `bkit open` or `bkit tab-new`")
+        }
+        if !s.tabs.contains(target.clone()) {
+            let msg = "tab `"
+            msg.push(target.clone())
+            msg.push("` is not open; run `bkit tabs`")
+            return handled_err("unknown_tab", msg)
+        }
+        let pairs: Vec<(str, str)> = []
+        put_str(mut pairs, "tabId", target.clone())
+        let reply = call_tool(mut s, "close", "preview_close", pairs, false, req.timeout_ms)
+        if reply.ok {
+            close_tab(mut s, target.clone())
+            return tab_reply(reply.data.clone(), true, s.tabs.len())
+        }
+        return handled_reply(reply)
+    }
+    if op == "status" {
+        let target = if req.tab.len() > 0 { req.tab.clone() } else { s.tab.clone() }
+        if target.len() == 0 {
+            return handled_err("no_tab", "no active tab; run `bkit open` or `bkit tab-new`")
+        }
+        let pairs: Vec<(str, str)> = []
+        put_str(mut pairs, "tabId", target)
+        let reply = call_tool(mut s, "status", "preview_status", pairs, false, req.timeout_ms)
+        if reply.ok {
+            if required_json_text(reply.data.clone(), "url").is_none() { return handled_err("malformed_reply", "Engine tab status has no readable URL") }
+            remember_url(mut s, reply.data.clone())
+            return Handled { line: ok_data_line(reply.data.clone()), stop: false }
+        }
+        return handled_reply(reply)
+    }
+    if op == "snapshot" || op == "find" {
+        let target = if req.tab.len() > 0 { req.tab.clone() } else { s.tab.clone() }
+        if target.len() == 0 { return handled_err("no_tab", "no active tab; run `bkit open` or `bkit tab-new`") }
+        let within = match s.refs.locator(target.clone(), req.within.clone()) {
+            .Ok(loc) => loc,
+            .Err(e) => return handled_err(e.code, e.message),
+        }
+        let spec = match compile_find(req.value == "regex", if op == "find" { req.arg.clone() } else { "".clone() }) {
+            .Ok(found) => found,
+            .Err(e) => return handled_err(e.code, e.message),
+        }
+        let out = snapshot_for(mut s, target.clone(), within, req.interactive, req.timeout_ms)
+        if !out.ok { return handled_err(out.code, out.message) }
+        let text = ""
+        let total: u64 = 0
+        let shown: u64 = 0
+        let printed: Vec<core.PageRow> = []
+        let incomplete = out.truncated
+        for i in 0..out.rows.len() {
+            if out.rows[i].element.name.len() >= 256 { incomplete = true }
+            if !core.page_visible(out.rows, i, req.interactive) { continue }
+            if op == "find" && !spec.matches(out.els[i].role.clone(), out.els[i].name.clone()) { continue }
+            total += 1
+            if shown >= 300 && !req.all && !req.as_json && !req.raw { continue }
+            let label = ""
+            if out.rows[i].interactive {
+                let one: Vec<core.Element> = [core.Element { native: out.els[i].native.clone(), role: out.els[i].role.clone(), name: out.els[i].name.clone(), tag: out.els[i].tag.clone(), disabled: out.els[i].disabled }]
+                label = s.refs.assign(target.clone(), one)[0].clone()
+            }
+            printed.push(out.rows[i].clone())
+            text.push(core.page_line(out.rows[i], label))
+            text.push("\n")
+            shown += 1
+        }
+        if op == "find" && total == 0 {
+            if core.looks_like_ref(req.within.clone()) && !s.evaluate_locator { return handled_err("unsupported_backend", "find --within REF text fallback requires preview_evaluate locator support; use a CSS selector") }
+            let pairs: Vec<(str, str)> = []
+            put_str(mut pairs, "tabId", target.clone())
+            let expression = "(() => { const scope = "
+            if core.looks_like_ref(req.within.clone()) {
+                put_str(mut pairs, "locator", within.clone())
+                expression.push("this")
+            } else if within.len() > 0 {
+                expression.push("document.querySelector(")
+                expression.push(q(within.clone()))
+                expression.push(")")
+            } else { expression.push("document.body") }
+            expression.push("; if (!scope) throw new Error('Search section is unavailable'); return {text:scope.innerText, incomplete:scope.querySelectorAll('iframe').length > 0 || Array.from(scope.querySelectorAll('*')).some(el=>el.shadowRoot)}; })()")
+            put_str(mut pairs, "expression", expression)
+            let read = call_tool(mut s, "read", "preview_evaluate", pairs, true, req.timeout_ms)
+            if read.ok {
+                let value = json_raw_field(read.data.clone(), "value")
+                let content = required_json_text(value.clone(), "text") ?? { return handled_err("malformed_reply", "Engine returned unreadable page text") }
+                let partial = try { std.json.Cursor.new(std.bytes.of_str(value).view_of()).bool_or("incomplete", true)? } catch { std.json.Bad { .. } => true }
+                if spec.matches("text", content.clone()) {
+                    let line = "text "
+                    line.push(q(find_excerpt(spec, content)))
+                    line.push("\n")
+                    return Handled { line: ok_data_line(core.page_text_data(line, 1, 1, false)), stop: false }
+                }
+                if !partial { return handled_err("not_found", "No matching page content") }
+            }
+            return handled_err("incomplete", "Could not search all page text; use --within or read")
+        }
+        if op == "find" && req.path.len() > 0 && (req.as_json || req.raw) {
+            let raw = if req.raw { json_raw_field(out.data.clone(), "nodes") } else { out.data.clone() }
+            return Handled { line: ok_data_line(obj([("file_text".clone(), q(text)), ("raw_result".clone(), raw)])), stop: false }
+        }
+        if req.as_json { return Handled { line: ok_data_line(out.data), stop: false } }
+        if req.raw {
+            let raw = json_raw_field(out.data, "nodes")
+            if raw.len() == 0 { return handled_err("malformed_reply", "Engine scene is missing its nodes") }
+            return Handled { line: ok_data_line(raw), stop: false }
+        }
+        let cut = out.truncated || shown < total
+        if cut {
+            text.push("… ")
+            if total > shown { text.push_u64(total - shown) } else { text.push("more") }
+            text.push(" rows remain: use --within, find, or --all\n")
+        }
+        if op == "find" {
+            report_observe_partial(mut s, target, printed, json_string_field(out.data.clone(), "documentId"), json_string_field(out.data.clone(), "url"))
+        } else {
+            report_observe(mut s, target, out.rows, json_string_field(out.data.clone(), "documentId"), json_string_field(out.data.clone(), "url"), cut)
+        }
+        return Handled { line: ok_data_line(core.page_text_data(text, total, shown, cut)), stop: false }
+    }
+    if op == "read" {
+        let target = if req.tab.len() > 0 { req.tab.clone() } else { s.tab.clone() }
+        if target.len() == 0 { return handled_err("no_tab", "no active tab; run `bkit open` or `bkit tab-new`") }
+        let loc = match s.refs.locator(target.clone(), req.arg.clone()) {
+            .Ok(v) => v,
+            .Err(e) => return handled_err(e.code, e.message),
+        }
+        let by_ref = core.looks_like_ref(req.arg.clone())
+        if by_ref && !s.evaluate_locator { return handled_err("unsupported_backend", "read REF requires an engine with preview_evaluate locator support; use read with a CSS selector") }
+        let deadline = core.deadline_ns(std.sys.Clock.now(), req.timeout_ms)
+        let content = ""
+        let offset: u64 = 0
+        let total: u64 = 0
+        loop {
+            let pairs: Vec<(str, str)> = []
+            put_str(mut pairs, "tabId", target.clone())
+            if by_ref { put_str(mut pairs, "locator", loc.clone()) }
+            put_str(mut pairs, "expression", read_slice_expression(loc.clone(), by_ref, offset))
+            let left = if deadline == 0 { 0 } else { report_left(deadline) }
+            if deadline > 0 && left < core.MIN_BUDGET_MS { return handled_err("timeout", "Read budget expired while reading page slices") }
+            let reply = call_tool(mut s, "read", "preview_evaluate", pairs, true, left)
+            if !reply.ok { return handled_reply(reply) }
+            let value = json_raw_field(reply.data.clone(), "value")
+            let slice = parse_page_slice(value)
+            let part = slice ?? { return handled_err("malformed_reply", "Engine returned an invalid page slice") }
+            if part.0 { return handled_err("usage", "read refuses password fields") }
+            if offset == 0 { total = part.3 } else if total != part.3 { return handled_err("incomplete", "Page text changed while reading slices; read a smaller section with a CSS selector") }
+            content.push(part.1)
+            if part.2 >= total { break }
+            if part.2 <= offset { return handled_err("incomplete", "Engine did not advance the page slice") }
+            offset = part.2
+        }
+        let data = text_wrapper(content)
+        if req.as_json || req.raw { return Handled { line: ok_data_line(obj([("value".clone(), data)])), stop: false } }
+        return Handled { line: ok_data_line(data), stop: false }
+    }
+    if op == "eval" {
+        let target = if req.tab.len() > 0 { req.tab.clone() } else { s.tab.clone() }
+        if target.len() == 0 {
+            return handled_err("no_tab", "no active tab; run `bkit open` or `bkit tab-new`")
+        }
+        let pairs: Vec<(str, str)> = []
+        put_str(mut pairs, "expression", req.arg.clone())
+        put_str(mut pairs, "tabId", target)
+        let reply = call_tool(mut s, "eval", "preview_evaluate", pairs, true, req.timeout_ms)
+        if !reply.ok {
+            return handled_reply(reply)
+        }
+        return Handled { line: ok_data_line(reply.data.clone()), stop: false }
+    }
+    if op == "state-save" || op == "state-load" {
+        let target = if req.tab.len() > 0 { req.tab.clone() } else { s.tab.clone() }
+        if target.len() == 0 { return handled_err("no_tab", "No active tab; run bkit open first") }
+        let reply = std.sync.Shared.with_mutex(s.store) { mut store =>
+            if op == "state-save" { login_save(mut s.engine, mut store, target, req) } else { login_load(mut s.engine, mut store, target, req) }
+        }
+        return handled_reply(reply)
+    }
+    if op == "console" || op == "requests" || op == "request" || op == "response-body" {
+        if (op == "request" || op == "response-body") && !core.engine_property(s.schema.clone(), "preview_open", "networkDetails") { return handled_err("unsupported_backend", "This engine needs preview_open.networkDetails for request headers and bodies") }
+        let target = if req.tab.len() > 0 { req.tab.clone() } else { s.tab.clone() }
+        if target.len() == 0 {
+            return handled_err("no_tab", "no active tab; run `bkit open` or `bkit tab-new`")
+        }
+        let pairs: Vec<(str, str)> = []
+        put_str(mut pairs, "tabId", target)
+        if req.clear {
+            pairs.push(("clear".clone(), "true".clone()))
+        }
+        let reply = call_tool(mut s, op.clone(), "preview_trace", pairs, false, req.timeout_ms)
+        if !reply.ok {
+            return handled_reply(reply)
+        }
+        if core.engine_property(s.schema.clone(), "preview_open", "networkDetails") && op != "console" { reply.data = core.network_without_timing_twins(reply.data.clone()) }
+        if op == "request" || op == "response-body" {
+            let number: u64 = try { std.num.parse_u64(req.arg.clone())? } catch { std.Malformed { .. } => 0, std.Overflow { .. } => 0 }
+            let entry = core.network_entry(reply.data.clone(), number) ?? { return handled_err("usage", "Request number is not in the current trace; run requests first") }
+            let entry = std.sync.Shared.with_mutex(s.secrets) { mut secrets => core.redact_reply_json(entry, secrets) }
+            let text = if op == "response-body" { json_string_field(entry.clone(), "body") } else { core.network_detail(entry.clone()) }
+            let data = "{\"request\":"
+            data.push(entry)
+            data.push(",\"text\":")
+            data.push(q(text))
+            data.push("}")
+            return Handled { line: ok_data_line(data), stop: false }
+        }
+        if op == "requests" && core.engine_property(s.schema.clone(), "preview_open", "networkDetails") && reply.data.ends_with("}") {
+            let data = reply.data[0..reply.data.len() - 1].clone()
+            data.push(",\"request_details\":true}")
+            return Handled { line: ok_data_line(data), stop: false }
+        }
+        return Handled { line: ok_data_line(reply.data.clone()), stop: false }
+    }
+    if op == "dialog-accept" || op == "dialog-dismiss" {
+        if !core.engine_property(s.schema.clone(), "preview_dialog", "accept") { return handled_err("unsupported_backend", "This engine needs preview_dialog to answer held dialogs") }
+        let target = if req.tab.len() > 0 { req.tab.clone() } else { s.tab.clone() }
+        let pairs: Vec<(str, str)> = [("accept", if op == "dialog-accept" { "true" } else { "false" })]
+        put_str(mut pairs, "tabId", target.clone())
+        if req.clear { put_str(mut pairs, "text", req.value.clone()) }
+        let reply = call_tool(mut s, op, "preview_dialog", pairs, false, req.timeout_ms)
+        if reply.ok { std.sync.Shared.with_mutex(s.store) { mut store => store_clear_dialog(mut store, target) } }
+        return handled_reply(reply)
+    }
+    if op == "set-color-scheme" || op == "set-media" || op == "pdf" {
+        let tool = if op == "set-color-scheme" { "preview_set_color_scheme" } else if op == "set-media" { "preview_set_media" } else { "preview_pdf" }
+        let field = if op == "set-color-scheme" { "colorScheme" } else if op == "set-media" { "mediaType" } else { "output" }
+        if !core.engine_property(s.schema.clone(), tool, field) { let message = "This engine needs "; message.push(tool); message.push("."); message.push(field); return handled_err("unsupported_backend", message) }
+        let target = if req.tab.len() > 0 { req.tab.clone() } else { s.tab.clone() }
+        let pairs: Vec<(str, str)> = []
+        put_str(mut pairs, "tabId", target)
+        put_str(mut pairs, field, if op == "pdf" { req.path.clone() } else { req.arg.clone() })
+        return handled_reply(call_tool(mut s, op, tool, pairs, true, req.timeout_ms))
+    }
+    if op == "screenshot" {
+        if req.arg.len() > 0 && !core.engine_property(s.schema.clone(), "preview_capture", "locator") { return handled_err("unsupported_backend", "This engine needs preview_capture.locator for element screenshots") }
+        if req.full_page && !core.engine_property(s.schema.clone(), "preview_capture", "fullPage") { return handled_err("unsupported_backend", "This engine needs preview_capture.fullPage for full-page screenshots") }
+        if req.full_page && req.arg.len() > 0 { return handled_err("usage", "An element screenshot cannot use --full-page") }
+        let target = if req.tab.len() > 0 { req.tab.clone() } else { s.tab.clone() }
+        if target.len() == 0 {
+            return handled_err("no_tab", "no active tab; run `bkit open` or `bkit tab-new`")
+        }
+        let pairs: Vec<(str, str)> = []
+        put_str(mut pairs, "tabId", target)
+        put_str(mut pairs, "output", req.path.clone())
+        if req.arg.len() > 0 {
+            let locator = match s.refs.locator(target.clone(), req.arg.clone()) { .Ok(v) => v, .Err(e) => return handled_err(e.code, e.message) }
+            put_str(mut pairs, "locator", locator)
+        }
+        if req.full_page { pairs.push(("fullPage", "true")) }
+        let reply = call_tool(mut s, "screenshot", "preview_capture", pairs, false, req.timeout_ms)
+        if !reply.ok {
+            return handled_reply(reply)
+        }
+        return Handled { line: ok_data_line(reply.data.clone()), stop: false }
+    }
+    if op == "downloads" {
+        drain_store_events(mut s)
+        let error = std.sync.Shared.with_mutex(s.store) { mut store => store.event_error.clone() }
+        if error.len() > 0 { return handled_err("malformed_reply", error) }
+        return Handled { line: ok_data_line(std.sync.Shared.with_mutex(s.store) { mut store => store_downloads(store) }), stop: false }
+    }
+    if op == "wait" && req.arg == "download" {
+        let number = std.sync.Shared.with_mutex(s.store) { mut store => store_download_number(store) }
+        let deadline = core.deadline_ns(std.sys.Clock.now(), req.timeout_ms)
+        loop {
+            if deadline > 0 && std.sys.Clock.now() >= deadline { return handled_err("timeout", std.sync.Shared.with_mutex(s.store) { mut store => store_download_timeout(store) }) }
+            drain_store_events(mut s)
+            if s.engine_dead { return handled_err("engine_unavailable", "Engine process exited") }
+            let error = std.sync.Shared.with_mutex(s.store) { mut store => store.event_error.clone() }
+            if error.len() > 0 { return handled_err("malformed_reply", error) }
+            if (std.sync.Shared.with_mutex(s.store) { mut store => store_completed_after(store, number) }) { return Handled { line: ok_data_line(std.sync.Shared.with_mutex(s.store) { mut store => store_downloads(store) }), stop: false } }
+            if deadline > 0 && std.sys.Clock.now() >= deadline { return handled_err("timeout", std.sync.Shared.with_mutex(s.store) { mut store => store_download_timeout(store) }) }
+            std.sys.Clock.sleep(std.time.millis(25))
+        }
+    }
+    if op == "wait" || op == "expect" {
+        let target = if req.tab.len() > 0 { req.tab.clone() } else { s.tab.clone() }
+        if target.len() == 0 {
+            return handled_err("no_tab", "no active tab; run `bkit open` or `bkit tab-new`")
+        }
+        let pairs: Vec<(str, str)> = []
+        put_str(mut pairs, "condition", req.arg.clone())
+        put_str(mut pairs, "value", req.value.clone())
+        if req.clear { pairs.push(("not", "true")) }
+        put_str(mut pairs, "tabId", target)
+        let reply = call_wait(mut s, pairs, req.timeout_ms)
+        if !reply.ok {
+            return handled_reply(reply)
+        }
+        return Handled { line: ok_data_line(reply.data.clone()), stop: false }
+    }
+    if op == "click" || op == "check" || op == "uncheck" || op == "dblclick" || op == "hover" || op == "right-click" || op == "type" || op == "fill" || op == "press" || op == "select" || op == "scroll" || op == "upload" || op == "drag" {
+        return handle_action(mut s, req, op)
+    }
+    if op == "close" {
+        let target = if req.tab.len() > 0 { req.tab.clone() } else { s.tab.clone() }
+        if target.len() == 0 {
+            return handled_err("no_tab", "no active tab; run `bkit open` or `bkit tab-new`")
+        }
+        let pairs: Vec<(str, str)> = []
+        put_str(mut pairs, "tabId", target.clone())
+        let reply = call_tool(mut s, "close", "preview_close", pairs, false, req.timeout_ms)
+        if reply.ok {
+            close_tab(mut s, target.clone())
+            return tab_reply(reply.data.clone(), true, s.tabs.len())
+        }
+        return handled_reply(reply)
+    }
+    let msg = "unknown command `"
+    msg.push(op.clone())
+    msg.push("`")
+    handled_err("usage", msg)
+}
+
+/// Runs one action command through `preview_act`.
+///
+/// `req.native` is the CLI's already-resolved input path (true = engine responder path,
+/// false = DOM events). `fill` sets `clear:true` and, with `req.submit`, follows a successful
+/// type with exactly one `press_key` Enter envelope.
+fn handle_action(mut s: Session, req: core.Request, op: str) -> Handled needs { std.sys.Poll, std.sys.Fs, std.sys.Process, std.sys.Clock } {
+    let command_started = std.sys.Clock.now()
+    if op == "press" && !core.valid_key(req.arg.clone()) && !s.fill_supported { return handled_err("unsupported_backend", "This engine needs the full keyboard in preview_act.press_key for this key") }
+    if op == "drag" && !core.engine_property(s.schema.clone(), "preview_act", "destination") { return handled_err("unsupported_backend", "This engine needs preview_act.destination for drag and drop") }
+    let target = if req.tab.len() > 0 { req.tab.clone() } else { s.tab.clone() }
+    if target.len() == 0 {
+        return handled_err("no_tab", "no active tab; run `bkit open` or `bkit tab-new`")
+    }
+    let action = if op == "dblclick" {
+        "double_click".clone()
+    } else if op == "hover" {
+        "hover".clone()
+    } else if op == "right-click" {
+        "right_click".clone()
+    } else if op == "fill" {
+        if s.fill_supported { "fill".clone() } else { "type".clone() }
+    } else if op == "type" {
+        "type".clone()
+    } else if op == "press" {
+        "press_key".clone()
+    } else if op == "select" {
+        "select_option".clone()
+    } else if op == "scroll" {
+        "scroll".clone()
+    } else if op == "drag" {
+        "drag".clone()
+    } else if op == "upload" {
+        "upload_file".clone()
+    } else {
+        "click".clone()
+    }
+    let pairs: Vec<(str, str)> = []
+    put_str(mut pairs, "action", action)
+    put_str(mut pairs, "tabId", target.clone())
+    let state_locator = req.arg.clone()
+    let has_locator = op == "click" || op == "check" || op == "uncheck" || op == "dblclick" || op == "hover" || op == "right-click" || op == "select" || op == "upload" || op == "drag" || ((op == "type" || op == "fill") && req.arg.len() > 0)
+    if has_locator {
+        let loc = match s.refs.locator(target.clone(), req.arg.clone()) {
+            .Ok(v) => v,
+            .Err(e) => return handled_err(e.code.clone(), e.message.clone()),
+        }
+        if core.looks_like_ref(req.arg.clone()) {
+            let check = snapshot_for(mut s, target.clone(), loc.clone(), false, req.timeout_ms)
+            if !check.ok { return handled_err(check.code, check.message) }
+            if check.els.len() == 0 { return handled_err("stale_ref", "Referenced element is no longer present; no action was sent") }
+            match s.refs.check_seen(target.clone(), req.arg.clone(), check.els[0]) {
+                .Ok(_) => (),
+                .Err(e) => return handled_err(e.code, e.message),
+            }
+        }
+        if req.arg.starts_with("@") {
+            let coords = req.arg[1..req.arg.len()].clone().split(",")
+            if coords.len() != 2 { return handled_err("usage", "coordinates need @x,y") }
+            let raw = "{\"x\":"
+            raw.push(coords[0].clone())
+            raw.push(",\"y\":")
+            raw.push(coords[1].clone())
+            raw.push("}")
+            let xy: Option<(i64, i64)> = try {
+                let c = std.json.Cursor.new(std.bytes.of_str(raw).view_of())
+                .Some((c.i64_or("x", 0)?, c.i64_or("y", 0)?))
+            } catch { std.json.Bad { .. } => .None }
+            match xy {
+                .Some(v) => { put_int(mut pairs, "x", v.0); put_int(mut pairs, "y", v.1) },
+                .None => return handled_err("usage", "coordinates need integer @x,y"),
+            }
+        } else if req.arg.starts_with("role=") {
+            let marker = req.arg.find("[name=") ?? req.arg.len()
+            if marker == req.arg.len() || !req.arg.ends_with("]") { return handled_err("usage", "role target needs role=ROLE[name=\"NAME\"]") }
+            let name_json = req.arg[marker + 6..req.arg.len() - 1].clone()
+            let name: Option<str> = try { .Some(std.json.Cursor.new(std.bytes.of_str(name_json).view_of()).as_str()?.clone()) } catch { std.json.Bad { .. } => .None }
+            let name = name ?? { return handled_err("usage", "role name must be a JSON quoted string") }
+            let role = req.arg[5..marker].clone()
+            if op == "check" || op == "uncheck" || s.identity_guard {
+                let truncated = false
+                loop {
+                    let left = core.remaining_ms(req.timeout_ms, core.elapsed_ms(command_started, std.sys.Clock.now()))
+                    if req.timeout_ms > 0 && left < core.MIN_BUDGET_MS {
+                        if truncated { return handled_err("incomplete", core.ROLE_INCOMPLETE_MESSAGE.clone()) }
+                        return handled_err("operation_failed", "No element has that role and name before the command deadline; no action was sent")
+                    }
+                    let scene = snapshot_for(mut s, target.clone(), "", false, left)
+                    if !scene.ok { return handled_err(scene.code, scene.message) }
+                    truncated = scene.truncated
+                    match core.role_target_locator(scene.rows, role.clone(), name.clone(), truncated, req.no_wait) {
+                        .Ok(locator) => { state_locator = locator; break },
+                        .Err(error) => {
+                            if req.no_wait || error.code != "operation_failed" { return handled_err(error.code, error.message) }
+                        },
+                    }
+                    std.sys.Clock.sleep(std.time.millis(50))
+                }
+                put_str(mut pairs, "locator", state_locator.clone())
+                if s.identity_guard { put_str(mut pairs, "expected_role", role.clone()); put_str(mut pairs, "expected_name", name.clone()) }
+            } else {
+                let target_pairs: Vec<(str, str)> = []
+                put_str(mut target_pairs, "role", role)
+                put_str(mut target_pairs, "name", name)
+                pairs.push(("target".clone(), obj(target_pairs)))
+            }
+        } else { put_str(mut pairs, "locator", loc) }
+    }
+    if op == "click" || op == "dblclick" || op == "hover" || op == "right-click" || op == "scroll" || op == "type" || op == "fill" {
+        pairs.push(("native".clone(), if req.native { "true".clone() } else { "false".clone() }))
+    }
+    if op == "type" || op == "fill" {
+        pairs.push(("text".clone(), q(req.value.clone())))
+    }
+    if op == "fill" {
+        pairs.push(("clear".clone(), "true".clone()))
+    }
+    if op == "select" {
+        pairs.push(("value".clone(), q(req.value.clone())))
+    }
+    if op == "drag" {
+        let destination = match s.refs.locator(target.clone(), req.value.clone()) { .Ok(v) => v, .Err(e) => return handled_err(e.code, e.message) }
+        if core.looks_like_ref(req.value.clone()) {
+            let check = snapshot_for(mut s, target.clone(), destination.clone(), false, req.timeout_ms)
+            if !check.ok { return handled_err(check.code, check.message) }
+            if check.els.len() != 1 { return handled_err("stale_ref", "Drag destination is no longer present") }
+            match s.refs.check_seen(target.clone(), req.value.clone(), check.els[0]) { .Ok(_) => (), .Err(e) => return handled_err(e.code, e.message) }
+        }
+        put_str(mut pairs, "destination", destination)
+    }
+    if op == "upload" {
+        if core.engine_property(s.schema.clone(), "preview_act", "paths") {
+            let root = std.sync.Shared.with_mutex(s.store) { mut store => store.upload_root.clone() }
+            let paths = core.upload_paths_for_root(req.paths.clone(), req.value.clone(), root.clone())
+            if core.login_upload_paths(paths.clone(), root) is .Some(error) { return handled_err("usage", error) }
+            pairs.push(("paths", core.login_origins_json(paths)))
+        } else {
+            if req.paths.len() != 1 { return handled_err("unsupported_backend", "This engine needs preview_act.paths for multiple files; legacy upload requires --upload-root and --lock-origin") }
+            if core.upload_name_error(req.value.clone()).is_some() { return handled_err("unsupported_backend", "This engine needs preview_act.paths for absolute file uploads; legacy upload requires a filename within --upload-root and --lock-origin") }
+            pairs.push(("path".clone(), q(req.value.clone())))
+        }
+    }
+    if op == "press" {
+        pairs.push(("key".clone(), q(req.arg.clone())))
+        if req.value.len() > 0 {
+            pairs.push(("modifiers".clone(), q(req.value.clone())))
+        }
+    }
+    if op == "scroll" {
+        put_int(mut pairs, "deltaX", req.x)
+        put_int(mut pairs, "deltaY", req.y)
+    }
+    let started = command_started
+    let deadline = core.deadline_ns(started, req.timeout_ms)
+    let before = if req.no_report { core.ReportBefore { seen: core.report_empty(target.clone()), current: core.report_empty(target.clone()), ok: false } } else { capture_before(mut s, target.clone(), deadline) }
+    let friendly = action_line(s.refs, target.clone(), req.arg.clone(), op.clone())
+    if op == "type" && !s.fill_supported { friendly.push("; typed without key events") }
+    let reply = core.parse_reply("{\"ok\":true,\"data\":{}}")
+    loop {
+        let elapsed = core.elapsed_ms(started, std.sys.Clock.now())
+        let left = core.remaining_ms(req.timeout_ms, elapsed)
+        if req.timeout_ms > 0 && left < core.MIN_BUDGET_MS {
+            if !reply.ok { return handled_reply(reply) }
+            return handled_err("timeout", "Command budget expired before an action could be sent")
+        }
+        let guarded_pairs = pairs.clone()
+        if core.engine_property(s.schema.clone(), "preview_act", "stable") && has_locator { guarded_pairs.push(("stable", "true")) }
+        if core.looks_like_ref(req.arg.clone()) {
+            let loc = match s.refs.locator(target.clone(), req.arg.clone()) { .Ok(v) => v, .Err(e) => return handled_err(e.code, e.message) }
+            // Pinned Dormer needs a complete scene for its atomic observation guard.
+            let check = snapshot_for(mut s, target.clone(), if s.identity_guard { loc.clone() } else { "".clone() }, false, left)
+            if !check.ok { return handled_err(check.code, check.message) }
+            let at = check.els.len()
+            for i in 0..check.els.len() {
+                let native = "scene-node="
+                native.push(check.els[i].native.clone())
+                if native == loc { at = i; break }
+            }
+            if at == check.els.len() { return handled_err("stale_ref", "Referenced element is no longer present; no action was sent") }
+            match s.refs.check_seen(target.clone(), req.arg.clone(), check.els[at]) { .Ok(_) => (), .Err(e) => return handled_err(e.code, e.message) }
+            if check.els[at].disabled {
+                reply = core.parse_reply("{\"ok\":false,\"code\":\"operation_failed\",\"message\":\"Target is disabled; no action was sent\",\"data\":{\"outcome\":\"rejected\"}}")
+                if req.no_wait { return handled_reply(reply) }
+                std.sys.Clock.sleep(std.time.millis(50))
+                continue
+            }
+            if s.identity_guard {
+                put_str(mut guarded_pairs, "expected_role", check.els[at].role.clone())
+                put_str(mut guarded_pairs, "expected_name", check.els[at].name.clone())
+            } else {
+                let scene = json_string_field(check.data.clone(), "sceneId")
+                if check.truncated || scene.len() == 0 { return handled_err("incomplete", "A complete engine observation is required to guard this ref; use a CSS or role target") }
+                put_str(mut guarded_pairs, "sceneId", scene)
+            }
+        }
+        if op == "check" || op == "uncheck" {
+            let loc = match s.refs.locator(target.clone(), state_locator.clone()) { .Ok(v) => v, .Err(e) => return handled_err(e.code, e.message) }
+            let check = snapshot_for(mut s, target.clone(), loc, false, left)
+            if !check.ok { return handled_err(check.code, check.message) }
+            if check.rows.len() != 1 { return handled_err("ambiguous_target", "check requires exactly one element") }
+            if !check.rows[0].mixed && check.rows[0].checked == (op == "check") { break }
+        }
+        let attempt = if left == 0 || left > 500 { 500 } else { left }
+        reply = call_tool(mut s, op.clone(), "preview_act", guarded_pairs, true, attempt)
+        if reply.ok { break }
+        if core.looks_like_ref(req.arg.clone()) && (reply.code == "stale_target" || reply.code == "identity_mismatch") {
+            let loc = match s.refs.locator(target.clone(), req.arg.clone()) { .Ok(v) => v, .Err(e) => return handled_err(e.code, e.message) }
+            let remaining = core.remaining_ms(req.timeout_ms, core.elapsed_ms(started, std.sys.Clock.now()))
+            if req.timeout_ms == 0 || remaining >= core.MIN_BUDGET_MS {
+                let current = snapshot_for(mut s, target.clone(), loc, false, remaining)
+                if current.ok && current.els.len() > 0 {
+                    match s.refs.check_seen(target.clone(), req.arg.clone(), current.els[0]) { .Ok(_) => (), .Err(e) => return handled_err(e.code, e.message) }
+                }
+            }
+            return handled_reply(reply)
+        }
+        let elapsed = core.elapsed_ms(started, std.sys.Clock.now())
+        if !core.retry_action(reply.code.clone(), json_string_field(reply.data.clone(), "outcome"), req.no_wait, req.timeout_ms, elapsed) { return handled_reply(reply) }
+        std.sys.Clock.sleep(std.time.millis(50))
+    }
+    if op == "type" && !s.fill_supported && reply.data.ends_with("}") {
+        let data = reply.data[0..reply.data.len() - 1].clone()
+        data.push(",\"typing\":\"typed without key events\"}")
+        reply.data = data
+    }
+    if op == "check" || op == "uncheck" {
+        let left = if deadline == 0 { 0 } else { report_left(deadline) }
+        let loc = match s.refs.locator(target.clone(), state_locator.clone()) { .Ok(v) => v, .Err(_) => "".clone() }
+        let check = if loc.len() > 0 && (deadline == 0 || left >= core.MIN_BUDGET_MS) { snapshot_for(mut s, target.clone(), loc, false, left) } else { SnapshotOutcome { ok: false, code: "timeout", message: "Checkbox verification budget expired", data: "{}", els: [], labels: [], rows: [], truncated: false } }
+        if !check.ok || check.rows.len() != 1 || check.rows[0].mixed || check.rows[0].checked != (op == "check") {
+            return handled_reply(core.Reply { ok: false, code: "operation_failed", message: "Checkbox did not reach the requested state; inspect the page before repeating", data: reply.data.clone(), effect: "unknown", next: "Inspect the checkbox state before repeating", joined: false, tabs: -1, report: "" })
+        }
+    }
+    if op == "fill" && req.submit {
+        let submit = submit_arguments(target.clone(), pairs)
+        let left = if deadline == 0 { 0 } else { report_left(deadline) }
+        if deadline > 0 && left < core.MIN_BUDGET_MS {
+            return handled_reply(core.Reply { ok: false, code: "timeout", message: "Field was filled but Enter was not sent before the budget expired; inspect the page before repeating", data: "{}", effect: "unknown", next: "", joined: false, tabs: -1, report: "" })
+        }
+        let sent = call_tool(mut s, "fill-submit".clone(), "preview_act", submit, true, left)
+        if !sent.ok {
+            // Typing already succeeded; a rejected Enter cannot make the whole fill safe to repeat.
+            sent.effect = "unknown"
+            return handled_reply(sent)
+        }
+        if !req.no_report {
+            sent.report = settle_after(mut s, target.clone(), before, friendly, deadline)
+            let state = report_target(mut s, req, target, pairs, deadline)
+            sent.report = core.report_with_target(sent.report.clone(), state)
+        }
+        return handled_reply(sent)
+    }
+    if !req.no_report || !reply.ok {
+        reply.report = settle_after(mut s, target.clone(), before, friendly, deadline)
+        let state = report_target(mut s, req, target, pairs, deadline)
+        reply.report = core.report_with_target(reply.report.clone(), state)
+    }
+    handled_reply(reply)
+}
+
+/// Enter belongs to the filled target, even when another control previously had focus.
+fn submit_arguments(tab: str, filled: Vec<(str, str)>) -> Vec<(str, str)> {
+    let pairs: Vec<(str, str)> = []
+    put_str(mut pairs, "action", "press_key")
+    put_str(mut pairs, "tabId", tab)
+    put_str(mut pairs, "key", "Enter")
+    for pair in filled {
+        if pair.0 == "locator" || pair.0 == "target" { pairs.push(pair.clone()) }
+    }
+    pairs
+}
+
+test "fill submit preserves locator or role target without sending text twice" {
+    let pairs = submit_arguments("t1", [("locator".clone(), q("#second")), ("text".clone(), q("value"))])
+    let json = obj(pairs)
+    assert json.contains("\"locator\":\"#second\"")
+    assert json.contains("\"action\":\"press_key\"")
+    assert !json.contains("\"text\"")
+    assert obj(submit_arguments("t2", [("target".clone(), "{\"role\":\"textbox\",\"name\":\"Email\"}".clone())])).contains("\"target\":{\"role\":\"textbox\"")
+}
+
+/// Bound each engine result below its 1 MiB limit, including worst-case JSON escaping.
+fn read_slice_expression(locator: str, by_ref: bool, offset: u64) -> str {
+    let expression = "(() => { const el = "
+    if by_ref { expression.push("this") } else {
+        expression.push("(() => { const locator = ")
+        expression.push(q(locator))
+        expression.push("; const nodes = !locator ? [document.body] : Array.from(document.querySelectorAll(locator)); if (nodes.length !== 1 || !nodes[0]) throw new Error('read requires exactly one current element'); return nodes[0]; })()")
+    }
+    expression.push("; if (el.tagName === 'INPUT' && el.type === ('pass' + 'word')) return {secret:true}; const text = String(el.matches('input,textarea,select') ? el.value : el.innerText); const start = ")
+    expression.push_u64(offset)
+    expression.push("; let end = Math.min(start + 32768, text.length); if (end < text.length && text.charCodeAt(end-1) >= 0xD800 && text.charCodeAt(end-1) <= 0xDBFF) end--; return {text:text.slice(start,end),next:end,total:text.length}; })()")
+    expression
+}
+
+test "read slices are bounded and do not split UTF16 surrogate pairs" {
+    let css = read_slice_expression("#content", false, 32768)
+    assert css.contains("const start = 32768")
+    assert css.contains("start + 32768")
+    assert css.contains("end--")
+    assert css.contains("document.querySelectorAll(\"#content\")") == false
+    assert css.contains("const locator = \"#content\"")
+    assert read_slice_expression("scene-node=x", true, 0).contains("const el = this;")
+}
+
+fn find_excerpt(spec: FindSpec, content: str) -> str {
+    if content.len() <= 400 { return content.clone() }
+    let start: u64 = 0
+    while start < content.len() {
+        let end = if start + 400 < content.len() { start + 400 } else { content.len() }
+        while end < content.len() && (content.byte(end) & 0xc0) == 0x80 { end += 1 }
+        let part = content[start..end].clone()
+        if spec.matches("text", part.clone()) {
+            let excerpt = if start > 0 { "…".clone() } else { "".clone() }
+            excerpt.push(part)
+            if end < content.len() { excerpt.push("…") }
+            return excerpt
+        }
+        if end == content.len() { break }
+        start += 200
+        while start < content.len() && (content.byte(start) & 0xc0) == 0x80 { start += 1 }
+    }
+    content.clone()
+}
+
+fn action_line(refs: core.RefTable, tab: str, arg: str, op: str) -> str {
+    let line = if op == "click" { "clicked".clone() } else if op == "fill" { "filled".clone() } else if op == "type" { "typed".clone() } else if op == "check" { "checked".clone() } else if op == "uncheck" { "unchecked".clone() } else { op.clone() }
+    if arg.len() > 0 {
+        line.push(" ")
+        if core.looks_like_ref(arg.clone()) {
+            line.push(arg.clone())
+            let description = refs.description(tab, arg)
+            if description.len() > 0 { line.push(" "); line.push(description) }
+        } else { line.push(q(arg)) }
+    }
+    line
+}
+
+/// Picks the tab name for a new tab: `default` when free, else the smallest free `t<n>`.
+pub fn next_tab_name(tabs: Vec<str>) -> str {
+    if !tabs.contains("default".clone()) {
+        return "default".clone()
+    }
+    let n: u64 = 1
+    loop {
+        let cand = "t"
+        cand.push_u64(n)
+        if !tabs.contains(cand.clone()) {
+            return cand
+        }
+        n += 1
+    }
+}
+
+/// Picks the name for `tab-new`: the smallest free `t<n>`, never `default`.
+pub fn next_tab_new_name(tabs: Vec<str>) -> str {
+    let n: u64 = 1
+    loop {
+        let cand = "t"
+        cand.push_u64(n)
+        if !tabs.contains(cand.clone()) {
+            return cand
+        }
+        n += 1
+    }
+}
+
+/// Active tab after `closed` is removed from `tabs_before` (which still contains it).
+///
+/// Closing the active tab focuses the next tab in opening order, or the previous one when the
+/// last tab was active; with no tabs left there is no active tab.
+pub fn next_active_after_close(tabs_before: Vec<str>, active: str, closed: str) -> str {
+    let idx: u64 = tabs_before.len()
+    let i: u64 = 0
+    while i < tabs_before.len() {
+        if tabs_before[i] == closed {
+            idx = i
+            i = tabs_before.len()
+        } else {
+            i += 1
+        }
+    }
+    if idx == tabs_before.len() {
+        return active.clone()
+    }
+    if active != closed {
+        return active.clone()
+    }
+    let remaining: Vec<str> = []
+    for j in 0..tabs_before.len() {
+        if j != idx {
+            remaining.push(tabs_before[j].clone())
+        }
+    }
+    if remaining.len() == 0 {
+        return "".clone()
+    }
+    let pick = if idx < remaining.len() { idx } else { remaining.len() - 1 }
+    remaining[pick].clone()
+}
+
+fn close_tab(mut s: Session, target: str) {
+    let next_tab = next_active_after_close(s.tabs.clone(), s.tab.clone(), target.clone())
+    let kept: Vec<str> = []
+    for i in 0..s.tabs.len() {
+        if s.tabs[i] != target {
+            kept.push(s.tabs[i].clone())
+        }
+    }
+    s.tabs = kept
+    s.tab = next_tab
+    s.refs.invalidate(target)
+}
+
+test "navigation to a nonblank URL cannot succeed at about blank" {
+    assert blank_navigation("http://127.0.0.1:1/", "{\"url\":\"about:blank\"}")
+    assert !blank_navigation("about:blank", "{\"url\":\"about:blank\"}")
+    assert !blank_navigation("", "{\"url\":\"about:blank\"}")
+    assert blank_navigation("http://example.test/", "{}")
+    assert blank_navigation("http://example.test/", "{\"url\":false}")
+    assert !blank_navigation("http://example.test/", "{\"url\":\"http://example.test/\"}")
+}
+
+test "death diagnostics strip URL queries and fragments" {
+    assert diagnostic_url("https://example.test/login?token=private#secret") == "https://example.test/login"
+    assert diagnostic_url("https://example.test/path#secret?query") == "https://example.test/path"
+    assert diagnostic_url("about:blank") == "about:blank"
+}
+
+test "wire version peek reads v without decoding the rest" {
+    assert peek_wire_version("{\"v\":2,\"op\":123}") is .Some(2)
+    assert peek_wire_version("{\"v\":1}") is .Some(1)
+    assert peek_wire_version("{\"op\":\"status\"}") is .None
+    assert peek_wire_version("junk") is .None
+}
+
+test "new tab name is default when free, then smallest free t<n>" {
+    let none: Vec<str> = []
+    assert next_tab_name(none) == "default"
+    let only_t1: Vec<str> = ["t1".clone()]
+    assert next_tab_name(only_t1) == "default"
+    let with_default: Vec<str> = ["default".clone()]
+    assert next_tab_name(with_default) == "t1"
+    let d_t1: Vec<str> = ["default".clone(), "t1".clone()]
+    assert next_tab_name(d_t1) == "t2"
+    let d_t2: Vec<str> = ["default".clone(), "t2".clone()]
+    assert next_tab_name(d_t2) == "t1"
+    let t1_t2: Vec<str> = ["t1".clone(), "t2".clone()]
+    assert next_tab_name(t1_t2) == "default"
+}
+
+test "tab-new picks the smallest free t<n> and never reuses default" {
+    let none: Vec<str> = []
+    assert next_tab_new_name(none) == "t1"
+    let only_t1: Vec<str> = ["t1".clone()]
+    assert next_tab_new_name(only_t1) == "t2"
+    let with_default: Vec<str> = ["default".clone()]
+    assert next_tab_new_name(with_default) == "t1"
+    let d_t1: Vec<str> = ["default".clone(), "t1".clone()]
+    assert next_tab_new_name(d_t1) == "t2"
+    let d_t2: Vec<str> = ["default".clone(), "t2".clone()]
+    assert next_tab_new_name(d_t2) == "t1"
+    let t2_only: Vec<str> = ["t2".clone()]
+    assert next_tab_new_name(t2_only) == "t1"
+}
+
+test "close focuses the next tab, else the previous, else none" {
+    let d_t1: Vec<str> = ["default".clone(), "t1".clone()]
+    assert next_active_after_close(d_t1, "t1".clone(), "t1".clone()) == "default"
+    assert next_active_after_close(d_t1, "default".clone(), "default".clone()) == "t1"
+    let d_t1_t2: Vec<str> = ["default".clone(), "t1".clone(), "t2".clone()]
+    assert next_active_after_close(d_t1_t2.clone(), "t1".clone(), "t1".clone()) == "t2"
+    assert next_active_after_close(d_t1_t2.clone(), "t2".clone(), "t2".clone()) == "t1"
+    // closing a non-active tab leaves the active tab alone
+    assert next_active_after_close(d_t1_t2.clone(), "default".clone(), "t1".clone()) == "default"
+    let only: Vec<str> = ["default".clone()]
+    assert next_active_after_close(only, "default".clone(), "default".clone()) == ""
+}

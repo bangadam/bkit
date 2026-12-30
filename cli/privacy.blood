@@ -1,0 +1,132 @@
+namespace bkit
+
+fn privacy_document(mut s: Session, tab: str) -> str needs { std.sys.Poll, std.sys.Process, std.sys.Clock } {
+    let pairs: Vec<(str, str)> = [("tabId".clone(), q(tab)), ("maxNodes".clone(), "1".clone())]
+    let reply = call_tool(mut s, "privacy-check", "scene_query", pairs, false, 500)
+    if reply.ok { dstr(reply.data, "documentId") } else { "" }
+}
+
+fn privacy_mark_document(mut s: Session, tab: str, document: str) {
+    std.sync.Shared.with_mutex(s.store) { mut store =>
+        let rows: Vec<(str, str)> = []
+        let found = false
+        for row in store.privacy_documents {
+            if row.0 == tab && row.1 == document { found = true }
+            if !(document.len() > 0 && row.0 == tab && row.1.len() == 0) { rows.push(row.clone()) }
+        }
+        if !found { rows.push((tab.clone(), document.clone())) }
+        store.privacy_documents = rows
+    }
+}
+
+fn privacy_document_tainted(mut s: Session, tab: str, document: str) -> bool {
+    let state = std.sync.Shared.with_mutex(s.store) { mut store =>
+        let found = false; let unknown = false
+        for row in store.privacy_documents {
+            if row.0 == tab && row.1 == document { found = true }
+            if row.0 == tab && row.1.len() == 0 { unknown = true }
+        }
+        (found, unknown)
+    }
+    if state.1 && document.len() > 0 { privacy_mark_document(mut s, tab, document) }
+    state.0 || state.1
+}
+
+fn privacy_masked_target(mut s: Session, req: core.Request, tab: str) -> bool needs { std.sys.Poll, std.sys.Process, std.sys.Clock } {
+    let target = if req.arg.len() > 0 { req.arg.clone() } else { ":focus" }
+    let locator = match s.refs.locator(tab.clone(), target) { .Ok(value) => value, .Err(_) => return false }
+    let pairs: Vec<(str, str)> = [("tabId".clone(), q(tab))]
+    let expression = "(() => { const el = "
+    if s.evaluate_locator { put_str(mut pairs, "locator", locator); expression.push("this") }
+    else {
+        if core.looks_like_ref(req.arg.clone()) { return false }
+        expression.push("document.querySelector("); expression.push(q(locator)); expression.push(")")
+    }
+    expression.push("; return {guard: el && el.tagName === 'INPUT' && el.type === ('pass'+'word') ? 0 : 1}; })()")
+    put_str(mut pairs, "expression", expression)
+    let reply = call_tool(mut s, "privacy-check", "preview_evaluate", pairs, true, 500)
+    reply.ok && draw(draw(reply.data, "value"), "guard") == "0"
+}
+
+fn privacy_environment_use(req: core.Request, values: Vec<str>) -> bool {
+    let text = if req.op == "eval" { req.arg.clone() } else if req.op == "type" || req.op == "fill" { req.value.clone() } else { return false }
+    for value in values { if value.len() > 0 && text.contains(value) { return true } }
+    false
+}
+
+fn privacy_screenshot_check(mut s: Session, tab: str) -> core.Reply needs { std.sys.Poll, std.sys.Process, std.sys.Clock } {
+    let values = std.sync.Shared.with_mutex(s.secrets) { mut values => values.clone() }
+    if values.len() == 0 { return core.parse_reply(ok_data_line("{\"value\":{\"guard\":0}}")) }
+    let document = privacy_document(mut s, tab.clone())
+    if document.len() == 0 { return core.parse_reply(ok_data_line("{\"value\":{\"guard\":2}}")) }
+    if privacy_document_tainted(mut s, tab.clone(), document) { return core.parse_reply(ok_data_line("{\"value\":{\"guard\":3}}")) }
+    let pairs: Vec<(str, str)> = [("tabId".clone(), q(tab)), ("expression".clone(), q(core.screenshot_guard_expression(values)))]
+    call_tool(mut s, "privacy-check", "preview_evaluate", pairs, true, 1500)
+}
+
+fn handle_request_inner(mut s: Session, line: str) -> Handled needs { std.sys.Poll, std.sys.Fs, std.sys.Process, std.sys.Clock } {
+    let decoded: Option<core.Request> = try { .Some(core.decode_request(std.bytes.of_str(line.clone()).view_of())?) } catch { std.json.Bad { .. } => .None }
+    let req = decoded ?? { return handle_request_raw(mut s, line) }
+    if req.v != core.WIRE_VERSION || req.session != s.name { return handle_request_raw(mut s, line) }
+    if req.secrets.len() > 0 {
+        std.sync.Shared.with_mutex(s.secrets) { mut values => for value in req.secrets { if value.len() > 0 && !values.contains(value) { values.push(value.clone()) } } }
+    }
+    if req.secret && req.value.len() > 0 { std.sync.Shared.with_mutex(s.secrets) { mut values => if !values.contains(req.value) { values.push(req.value.clone()) } } }
+    let tab = if req.tab.len() > 0 { req.tab.clone() } else { s.tab.clone() }
+    if req.op == "__screenshot-check" { return handled_reply(privacy_screenshot_check(mut s, tab)) }
+    let values = std.sync.Shared.with_mutex(s.secrets) { mut values => values.clone() }
+    let started = std.sys.Clock.now()
+    let sensitive = req.op != "__screenshot-check" && req.op != "privacy-check" && privacy_environment_use(req, values)
+    let mark = sensitive && (req.op == "eval" || !privacy_masked_target(mut s, req, tab.clone()))
+    let document = if mark { privacy_document(mut s, tab.clone()) } else { "" }
+    let adjusted = req.clone()
+    if mark && req.timeout_ms > 0 {
+        adjusted.timeout_ms = core.remaining_ms(req.timeout_ms, core.elapsed_ms(started, std.sys.Clock.now()))
+        if adjusted.timeout_ms < core.MIN_BUDGET_MS { return handled_reply(failure_reply("timeout", "Input privacy check exhausted the deadline before dispatch", "none", "")) }
+    }
+    let result = handle_request_raw(mut s, if mark { core.encode_request(adjusted) } else { line })
+    let reply = core.parse_reply(result.line.clone())
+    if mark && (reply.ok || reply.effect != "none") {
+        if document.len() == 0 { document = privacy_document(mut s, tab.clone()) }
+        privacy_mark_document(mut s, tab, document)
+    }
+    result
+}
+
+fn evidence_screenshot_reason(mut s: Session, tab: str) -> str needs { std.sys.Poll, std.sys.Process, std.sys.Clock } {
+    let reply = privacy_screenshot_check(mut s, tab)
+    core.screenshot_omission_reason(reply.ok, reply.data)
+}
+
+fn recording_input_warning(mut s: Session, req: core.Request, tab: str) -> str needs { std.sys.Poll, std.sys.Process, std.sys.Clock } {
+    if req.op != "type" && req.op != "fill" { return "" }
+    let values = std.sync.Shared.with_mutex(s.secrets) { mut values => values.clone() }
+    if !privacy_environment_use(req, values) || privacy_masked_target(mut s, req, tab) { return "" }
+    "video warning: an environment value may be visible in the recording; the input is not verified as a masked field"
+}
+
+fn privacy_warning_data(data: str, warning: str) -> str {
+    if warning.len() == 0 || dstr(data, "privacy_warning").len() > 0 { return data.clone() }
+    let raw = data.trim()
+    if !raw.starts_with("{") || !raw.ends_with("}") { return data.clone() }
+    let out = raw[0..(raw.len() - 1)].clone()
+    if raw.len() > 2 { out.push(",") }
+    out.push("\"privacy_warning\":"); out.push(q(warning)); out.push("}")
+    out
+}
+
+fn runner_screenshot_reason(base: Args, root: str, session: str) -> str needs { std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Net, std.sys.Unix, std.sys.Poll } {
+    if base.script_secrets.len() == 0 { return "" }
+    let check = base.clone(); check.op = "__screenshot-check"; check.positionals = []; check.no_report = true; check.timeout_ms = 2000
+    let reply = script_exchange_at(check, root, session)
+    core.screenshot_omission_reason(reply.ok, reply.data)
+}
+
+test "environment taint excludes URL-only values and includes transformed eval input" {
+    let req = core.Request.of("open"); req.arg = "https://example.test"; req.value = "https://example.test"
+    assert !privacy_environment_use(req, ["https://example.test"])
+    req.op = "goto"; assert !privacy_environment_use(req, ["https://example.test"])
+    req.op = "eval"; req.arg = "'private-value'.toUpperCase()"; assert privacy_environment_use(req, ["private-value"])
+    req.op = "fill"; req.value = "prefix-private-value"; assert privacy_environment_use(req, ["private-value"])
+    req.value = "harmless"; assert !privacy_environment_use(req, ["private-value"])
+}

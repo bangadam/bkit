@@ -1,0 +1,211 @@
+namespace core
+
+/// Default per-command timeout budget (milliseconds), held by the CLI client.
+pub const DEFAULT_TIMEOUT_MS: u64 = 15_000
+
+/// Largest `timeoutMs` the engine contract accepts.
+pub const ENGINE_TIMEOUT_CAP_MS: u64 = 60_000
+
+/// Below this much remaining budget the client fails locally instead of calling the engine.
+pub const MIN_BUDGET_MS: u64 = 200
+
+/// Idle time after which the session daemon exits on its own (30 minutes).
+pub const IDLE_NS: u64 = 30 * 60 * 1_000_000_000
+
+/// Extra time the daemon waits for an engine reply beyond the client's remaining budget, so the
+/// client's own deadline always fires first (`timeout`, exit 5) instead of an engine timeout (exit 4).
+pub const DAEMON_GRACE_MS: u64 = 500
+
+/// `timeoutMs` sent to the engine: `min(remaining, 60_000)`. `0` (unlimited) maps to the cap.
+pub fn engine_timeout_ms(remaining_ms: u64) -> u64 {
+    if remaining_ms == 0 {
+        return ENGINE_TIMEOUT_CAP_MS
+    }
+    if remaining_ms > ENGINE_TIMEOUT_CAP_MS {
+        ENGINE_TIMEOUT_CAP_MS
+    } else {
+        remaining_ms
+    }
+}
+
+/// Whether the remaining budget is too small to bother calling the engine.
+pub fn local_timeout_before_call(remaining_ms: u64) -> bool {
+    remaining_ms > 0 && remaining_ms < MIN_BUDGET_MS
+}
+
+/// Operations that are safe to retry after an engine `timeout`: reads only. Actions never retry.
+pub fn retryable_op(op: str) -> bool {
+    op == "read" || op == "snapshot" || op == "status" || op == "console" || op == "requests" || op == "eval" || op == "screenshot" || op == "wait"
+}
+
+/// Budget left after `elapsed_ms` of a `budget_ms` command; `0` means unlimited when given `0`.
+pub fn remaining_ms(budget_ms: u64, elapsed_ms: u64) -> u64 {
+    if budget_ms == 0 {
+        return 0
+    }
+    if elapsed_ms >= budget_ms {
+        0
+    } else {
+        budget_ms - elapsed_ms
+    }
+}
+
+/// Milliseconds elapsed between two monotonic clock readings.
+pub fn elapsed_ms(start_ns: u64, now_ns: u64) -> u64 {
+    if now_ns > start_ns {
+        (now_ns - start_ns) / 1_000_000
+    } else {
+        0
+    }
+}
+
+/// Retry decision: read-only op, engine code `timeout`, at most one retry, and only when the
+/// remaining deadline is still at least the duration of the first attempt (and usable).
+pub fn should_retry(op: str, code: str, budget_ms: u64, elapsed_ms: u64, attempts: u64) -> bool {
+    if attempts != 1 {
+        return false
+    }
+    if code != "timeout" {
+        return false
+    }
+    if !retryable_op(op) {
+        return false
+    }
+    if budget_ms == 0 {
+        return true
+    }
+    let left = remaining_ms(budget_ms, elapsed_ms)
+    left >= MIN_BUDGET_MS && left >= elapsed_ms
+}
+
+/// An action can be retried only when the engine guarantees no event was dispatched.
+pub fn retry_action(code: str, outcome: str, no_wait: bool, budget_ms: u64, elapsed: u64) -> bool {
+    !no_wait && outcome == "rejected" && (code == "occluded_target" || code == "operation_failed") && (budget_ms == 0 || remaining_ms(budget_ms, elapsed) >= MIN_BUDGET_MS)
+}
+
+test "only explicit safe action refusals can retry" {
+    assert retry_action("occluded_target", "rejected", false, 2000, 50)
+    assert retry_action("operation_failed", "rejected", false, 0, 9999)
+    assert !retry_action("occluded_target", "rejected", true, 2000, 50)
+    assert !retry_action("stale_target", "rejected", false, 2000, 50)
+    assert !retry_action("timeout", "rejected", false, 2000, 50)
+    assert !retry_action("operation_failed", "failed", false, 2000, 50)
+    assert !retry_action("operation_failed", "", false, 2000, 50)
+    assert !retry_action("operation_failed", "rejected", false, 2000, 1801)
+}
+
+/// Absolute monotonic deadline for `timeout_ms` from `now_ns`; `0` means unlimited.
+pub fn deadline_ns(now_ns: u64, timeout_ms: u64) -> u64 {
+    if timeout_ms == 0 {
+        0
+    } else {
+        now_ns + timeout_ms * 1_000_000
+    }
+}
+
+/// Whether a (nonzero) deadline has passed.
+pub fn deadline_passed(deadline: u64, now_ns: u64) -> bool {
+    deadline > 0 && now_ns >= deadline
+}
+
+/// Nanoseconds left before `deadline`; `0` when unlimited or expired.
+pub fn ns_left(deadline: u64, now_ns: u64) -> u64 {
+    if deadline == 0 {
+        return 0
+    }
+    if now_ns >= deadline {
+        0
+    } else {
+        deadline - now_ns
+    }
+}
+
+/// Whether the daemon has been idle for at least `idle_ns`.
+pub fn idle_expired(last_active_ns: u64, now_ns: u64, idle_ns: u64) -> bool {
+    if now_ns < last_active_ns {
+        return false
+    }
+    now_ns - last_active_ns >= idle_ns
+}
+
+test "engine timeout clamps to the 60s cap" {
+    assert engine_timeout_ms(0) == 60_000
+    assert engine_timeout_ms(150) == 150
+    assert engine_timeout_ms(15_000) == 15_000
+    assert engine_timeout_ms(60_000) == 60_000
+    assert engine_timeout_ms(90_000) == 60_000
+}
+
+test "local timeout fires only below 200 ms and never for unlimited" {
+    assert !local_timeout_before_call(0)
+    assert local_timeout_before_call(1)
+    assert local_timeout_before_call(199)
+    assert !local_timeout_before_call(200)
+    assert !local_timeout_before_call(15_000)
+}
+
+test "remaining budget arithmetic keeps unlimited at zero" {
+    assert remaining_ms(0, 5_000) == 0
+    assert remaining_ms(15_000, 0) == 15_000
+    assert remaining_ms(15_000, 300) == 14_700
+    assert remaining_ms(15_000, 15_000) == 0
+    assert remaining_ms(15_000, 99_000) == 0
+    assert elapsed_ms(1_000, 1_000) == 0
+    assert elapsed_ms(1_000, 1_000 + 12_345_678) == 12
+    assert elapsed_ms(1_000, 500) == 0
+}
+
+test "read-only ops are retryable, actions are not" {
+    assert retryable_op("snapshot")
+    assert retryable_op("status")
+    assert retryable_op("console")
+    assert retryable_op("requests")
+    assert retryable_op("eval")
+    assert retryable_op("screenshot")
+    assert retryable_op("wait")
+    assert !retryable_op("click")
+    assert !retryable_op("type")
+    assert !retryable_op("fill")
+    assert !retryable_op("press")
+    assert !retryable_op("open")
+    assert !retryable_op("close")
+    assert !retryable_op("goto")
+}
+
+test "retry needs timeout code, read-only op, one attempt and enough budget" {
+    // normal read-only timeout with plenty of budget left
+    assert should_retry("status", "timeout", 15_000, 300, 1)
+    // only one retry
+    assert !should_retry("status", "timeout", 15_000, 300, 2)
+    // other engine codes never retry
+    assert !should_retry("status", "javascript", 15_000, 300, 1)
+    assert !should_retry("status", "unknown_tab", 15_000, 300, 1)
+    // actions never retry
+    assert !should_retry("click", "timeout", 15_000, 300, 1)
+    assert !should_retry("open", "timeout", 15_000, 300, 1)
+    // unlimited budget always has room
+    assert should_retry("wait", "timeout", 0, 5_000, 1)
+    // remaining must cover the first attempt's duration
+    assert should_retry("eval", "timeout", 1_000, 500, 1)
+    assert !should_retry("eval", "timeout", 1_000, 501, 1)
+    // remaining under the 200 ms floor is not usable
+    assert !should_retry("status", "timeout", 500, 350, 1)
+    assert should_retry("status", "timeout", 500, 100, 1)
+}
+
+test "deadlines and idle expiry" {
+    assert deadline_ns(10, 0) == 0
+    assert deadline_ns(10, 5) == 10 + 5_000_000
+    assert !deadline_passed(0, 999_999_999)
+    assert !deadline_passed(1_000, 999)
+    assert deadline_passed(1_000, 1_000)
+    assert ns_left(0, 500) == 0
+    assert ns_left(1_000, 400) == 600
+    assert ns_left(1_000, 1_000) == 0
+
+    let idle = 30 * 60 * 1_000_000_000
+    assert idle == IDLE_NS
+    assert !idle_expired(1_000, 1_000 + idle - 1, idle)
+    assert idle_expired(1_000, 1_000 + idle, idle)
+    assert !idle_expired(1_000, 500, idle)
+}

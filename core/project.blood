@@ -1,0 +1,100 @@
+namespace core
+
+fn parent_folder(path: str) -> str {
+    let end = path.len()
+    while end > 1 && path.byte(end - 1) == '/' { end -= 1 }
+    while end > 1 && path.byte(end - 1) != '/' { end -= 1 }
+    if end > 1 { end -= 1 }
+    path[0..end].clone()
+}
+
+/// Nearest .git directory or worktree marker; otherwise the current directory.
+pub fn project_folder() -> str needs { std.sys.Fs } {
+    let cwd: str = try { std.sys.Fs.resolve(".")? } catch { std.sys.IoError { .. } => "/".clone() }
+    let folder = cwd.clone()
+    while folder.len() > 0 {
+        let marker = folder.clone()
+        marker.push("/.git")
+        let exists: bool = try { std.sys.Fs.exists(marker)? } catch { std.sys.IoError { .. } => false }
+        if exists { return folder }
+        let parent = parent_folder(folder)
+        if parent == folder { break }
+        folder = parent
+    }
+    cwd
+}
+
+/// Stable path hash distinguishes worktrees; the readable prefix fits the socket budget.
+pub fn project_session(folder: str, root: str) -> str {
+    let hash: u64 = 5381
+    for i in 0..folder.len() { hash = (hash * 33 + folder.byte(i).to_u64()) % 4294967291 }
+    let suffix = "-"
+    let digits = "0123456789abcdef"
+    let shift: u64 = 28
+    for i in 0..8 {
+        let digit = (hash >> shift) & 15
+        suffix.push(digits[digit..(digit + 1)].clone())
+        if shift >= 4 { shift -= 4 }
+    }
+    let start: u64 = 0
+    for i in 0..folder.len() { if folder.byte(i) == '/' { start = i + 1 } }
+    let base = ""
+    for i in start..folder.len() {
+        let c = folder.byte(i)
+        if (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') || c == '.' || c == '_' || c == '-' {
+            base.push(folder[i..(i + 1)].clone())
+        } else { base.push("-") }
+    }
+    if base.len() == 0 { base = "project" }
+    let limit: u64 = MAX_SESSION_LEN
+    let overhead = socket_path(root, "").len()
+    if overhead < MAX_SOCKET_PATH_LEN && MAX_SOCKET_PATH_LEN - overhead < limit { limit = MAX_SOCKET_PATH_LEN - overhead }
+    let prefix: u64 = 1
+    if limit > suffix.len() { prefix = limit - suffix.len() }
+    if base.len() > prefix { base = base[0..prefix].clone() }
+    base.push(suffix)
+    base
+}
+
+/// Canonical HTTP origin, including normalized default ports.
+pub fn url_origin(url: str) -> str {
+    let scheme: str = if url.starts_with("https://") { "https" } else if url.starts_with("http://") { "http" } else { return "" }
+    let start: u64 = if scheme == "https" { 8 } else { 7 }
+    let end = url.len()
+    for i in start..url.len() {
+        let c = url.byte(i)
+        if (c == '/' || c == '?' || c == '#') && end == url.len() { end = i }
+    }
+    let authority = url[start..end].clone()
+    let host_start: u64 = 0
+    for i in 0..authority.len() { if authority.byte(i) == '@' { host_start = i + 1 } }
+    let host = authority[host_start..].lower()
+    let port: str = if scheme == "https" { ":443" } else { ":80" }
+    if host.ends_with(port) { host = host[0..(host.len() - port.len())].clone() }
+    if host.len() == 0 { return "" }
+    let out = scheme.clone()
+    out.push("://")
+    out.push(host)
+    out
+}
+
+test "project sessions separate worktrees and fit the socket budget" {
+    let a = project_session("/tmp/work/my project", "/tmp/state")
+    assert valid_session_name(a)
+    assert a.starts_with("my-project-")
+    assert a != project_session("/tmp/other/my project", "/tmp/state")
+    assert a == project_session("/tmp/work/my project", "/tmp/state")
+    let root = "/Users/someone/.local/state/bkit"
+    let b = project_session("/tmp/very-long-project-name-that-would-have-exceeded-the-socket-limit", root)
+    assert !socket_too_long(root, b)
+    assert parent_folder("/a/b") == "/a"
+    assert parent_folder("/a") == "/"
+    assert parent_folder("/") == "/"
+}
+
+test "origin matching ignores path and normalizes default port" {
+    assert url_origin("https://EXAMPLE.com:443/path?q=1") == "https://example.com"
+    assert url_origin("http://example.com:80/") == "http://example.com"
+    assert url_origin("http://127.0.0.1:8000/a") == "http://127.0.0.1:8000"
+    assert url_origin("about:blank") == ""
+}

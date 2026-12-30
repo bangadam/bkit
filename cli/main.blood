@@ -1,0 +1,1056 @@
+namespace bkit
+
+const VERSION: str = "0.1.0"
+
+pub fn main() -> u8 {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let argv = std.os.args()
+        let a = parse_args(argv)
+        dispatch(a)
+    }
+}
+
+fn state_root() -> str needs { std.sys.Env } {
+    core.resolve_state_root(std.sys.Env.var_non_empty("BKIT_STATE"), std.sys.Env.var_non_empty("HOME"))
+}
+
+fn session_name(a: Args) -> str needs { std.sys.Env, std.sys.Fs } {
+    if a.session_given {
+        return a.session.clone()
+    }
+    match std.sys.Env.var_non_empty("BKIT_SESSION") {
+        .Some(v) => v,
+        .None => core.project_session(core.project_folder(), state_root()),
+    }
+}
+
+fn needs_daemon(op: str) -> bool {
+    lookup_command(op).is_some() && op != "list" && op != "help" && op != "version"
+}
+
+fn say(text: str) needs { std.sys.Stdio } {
+    std.sys.Stdio.write_out(std.bytes.of_str(text).view_of()) ?? ()
+}
+
+fn parse_i64_arg(text: str) -> Option<i64> {
+    try {
+        .Some(std.num.parse_i64(text)?)
+    } catch {
+        std.Malformed { .. } => .None,
+        std.Overflow { .. } => .None,
+    }
+}
+
+/// Local argument checks for commands that have landed; returns a usage message when invalid.
+fn validate_op_args(a: Args) -> Option<str> {
+    if lookup_command(a.op) is .Some(c) {
+        if a.positionals.len() < c.min_args || a.positionals.len() > c.max_args {
+            let msg = "usage: bkit "
+            msg.push(c.usage)
+            return .Some(msg)
+        }
+    }
+    for i in 0..a.flags.len() {
+        if !command_flag_allowed(a.op, a.flags[i]) {
+            let msg = "option --"
+            msg.push(a.flags[i].clone())
+            msg.push(" is not used by ")
+            msg.push(a.op.clone())
+            return .Some(msg)
+        }
+    }
+    if validate_mock(a) is .Some(msg) { return .Some(msg) }
+    if a.op == "pointer" && a.positionals[0] != "on" && a.positionals[0] != "off" { return .Some("pointer needs on or off") }
+    if (a.op == "video-start" || a.op == "trace-start" || a.op == "mark") && a.positionals[0].len() == 0 { return .Some("evidence command needs a non-empty path or target") }
+    if a.width < 0 || a.height < 0 { return .Some("viewport dimensions must be positive integers") }
+    for i in 0..a.flags.len() {
+        if (a.flags[i] == "width" && a.width == 0) || (a.flags[i] == "height" && a.height == 0) {
+            return .Some("viewport dimensions must be positive integers")
+        }
+        if (a.flags[i] == "lock-origin" && a.lock_origin.len() == 0) || (a.flags[i] == "upload-root" && a.upload_root.len() == 0) || (a.flags[i] == "filename" && a.filename.len() == 0) || (a.flags[i] == "tab" && a.tab.len() == 0) || (a.flags[i] == "within" && a.within.len() == 0) || (a.flags[i] == "download-dir" && a.download_dir.len() == 0) || (a.flags[i] == "root" && a.root.len() == 0) {
+            return .Some("option needs a non-empty value")
+        }
+    }
+    if a.op == "expect" && (a.positionals.len() != 2 || (a.positionals[0] != "text" && a.positionals[0] != "selector" && a.positionals[0] != "url") || a.positionals[1].len() == 0) { return .Some("expect needs text|selector|url and a non-empty VALUE") }
+    if a.op == "test" && (a.workers == 0 || a.workers > 32 || a.report_dir.len() == 0) { return .Some("test needs 1-32 workers and a non-empty report directory") }
+    if a.op == "goto" && (a.positionals.len() == 0 || a.positionals[0].len() == 0) {
+        return .Some("goto needs a URL".clone())
+    }
+    if a.op == "resize" {
+        if a.positionals.len() < 2 {
+            return .Some("resize needs WIDTH HEIGHT in CSS pixels".clone())
+        }
+        let w_ok = match parse_i64_arg(a.positionals[0].clone()) {
+            .Some(w) => w > 0,
+            .None => false,
+        }
+        let h_ok = match parse_i64_arg(a.positionals[1].clone()) {
+            .Some(h) => h > 0,
+            .None => false,
+        }
+        if !w_ok || !h_ok {
+            return .Some("resize needs positive integer WIDTH and HEIGHT".clone())
+        }
+    }
+    if a.op == "tab-select" && (a.positionals.len() == 0 || a.positionals[0].len() == 0) {
+        return .Some("tab-select needs a tab ID (e.g. t1)".clone())
+    }
+    if a.op == "find" {
+        if a.regex.len() > 0 && a.positionals.len() > 0 {
+            return .Some("find takes either TEXT or --regex PATTERN, not both")
+        }
+        if a.regex.len() == 0 && a.positionals.len() == 0 {
+            return .Some("find needs TEXT or --regex PATTERN")
+        }
+        let regex_mode = a.flags.contains("regex")
+        if regex_mode && a.regex.len() == 0 { return .Some("--regex needs a non-empty pattern") }
+        let query = if regex_mode { a.regex.clone() } else { a.positionals[0].clone() }
+        if compile_find(regex_mode, query) is .Err(e) { return .Some(e.message) }
+    }
+    if a.op == "eval" {
+        if a.positionals.len() == 0 {
+            return .Some("eval needs a JavaScript expression")
+        }
+        let joined = std.text.join(a.positionals.clone(), " ")
+        if joined.trim().len() == 0 {
+            return .Some("eval needs a JavaScript expression")
+        }
+    }
+    if a.op == "wait" {
+        if a.positionals.len() == 0 {
+            return .Some("wait needs a condition: selector, text, url or network_idle")
+        }
+        let cond = a.positionals[0].clone()
+        if cond != "download" && !core.valid_wait_condition(cond.clone()) {
+            let msg = "unknown wait condition `"
+            msg.push(cond)
+            msg.push("`; use selector, text, url or network_idle")
+            return .Some(msg)
+        }
+        if cond != "download" && core.wait_needs_value(cond.clone()) {
+            if a.positionals.len() < 2 || a.positionals[1].len() == 0 {
+                let msg = "wait "
+                msg.push(cond.clone())
+                msg.push(" needs a non-empty VALUE")
+                return .Some(msg)
+            }
+            if a.positionals.len() > 2 {
+                return .Some("wait CONDITION VALUE takes two arguments; quote values that contain spaces")
+            }
+        } else if a.positionals.len() > 1 {
+            return .Some("wait network_idle/download takes no VALUE")
+        }
+    }
+    if a.dom && a.native {
+        return .Some("choose either --dom or --native, not both")
+    }
+    if a.native && (a.op == "type" || a.op == "fill") {
+        return .Some("type/fill always use the DOM path; remove --native".clone())
+    }
+    if a.op == "click" || a.op == "dblclick" || a.op == "hover" || a.op == "right-click" {
+        if a.positionals.len() != 1 || a.positionals[0].len() == 0 {
+            let msg = a.op.clone()
+            msg.push(" needs a ref (e.g. e1) or a CSS selector")
+            return .Some(msg)
+        }
+    }
+    if a.flags.contains("env") && a.env_name.len() == 0 {
+        return .Some("option --env needs a non-empty variable name".clone())
+    }
+    if a.op == "type" {
+        if a.flags.contains("env") {
+            if a.positionals.len() > 1 {
+                return .Some("type --env NAME takes at most one REF; do not pass TEXT with --env".clone())
+            }
+            if a.positionals.len() == 1 && a.positionals[0].len() == 0 {
+                return .Some("type REF --env NAME needs a non-empty ref or CSS selector".clone())
+            }
+        } else {
+            if a.positionals.len() == 0 || a.positionals.len() > 2 {
+                return .Some("type needs TEXT (current focus) or REF TEXT".clone())
+            }
+            if a.positionals.len() == 2 && a.positionals[0].len() == 0 {
+                return .Some("type REF TEXT needs a non-empty ref or CSS selector".clone())
+            }
+        }
+    }
+    if a.op == "fill" {
+        if a.flags.contains("env") {
+            if a.positionals.len() != 1 {
+                return .Some("fill --env NAME takes one REF".clone())
+            }
+        } else if a.positionals.len() != 2 {
+            return .Some("fill needs REF TEXT".clone())
+        }
+        if a.positionals.len() > 0 && a.positionals[0].len() == 0 {
+            return .Some("fill REF TEXT needs a non-empty ref or CSS selector".clone())
+        }
+    }
+    if a.op == "check" || a.op == "uncheck" {
+        if a.positionals.len() != 1 || a.positionals[0].len() == 0 {
+            let msg = a.op.clone()
+            msg.push(" needs a ref (e.g. e1), role=ROLE[name=\"NAME\"], @x,y or a CSS selector")
+            return .Some(msg)
+        }
+    }
+    if a.op == "press" {
+        if a.dom {
+            return .Some("press has no DOM path; remove --dom".clone())
+        }
+        if a.positionals.len() != 1 || a.positionals[0].len() == 0 {
+            return .Some("press needs one KEY (e.g. Enter or Shift+Tab)".clone())
+        }
+        match core.parse_key_chord(a.positionals[0].clone()) {
+            .Ok(_) => (),
+            .Err(e) => return .Some(e.message.clone()),
+        }
+    }
+    if a.op == "select" {
+        if a.positionals.len() != 2 {
+            return .Some("select needs REF VALUE".clone())
+        }
+        if a.positionals[0].len() == 0 {
+            return .Some("select REF VALUE needs a non-empty ref or CSS selector".clone())
+        }
+    }
+    if a.op == "scroll" {
+        if a.positionals.len() != 2 {
+            return .Some("scroll needs DX DY in CSS pixels".clone())
+        }
+        let dx_ok = match parse_i64_arg(a.positionals[0].clone()) {
+            .Some(_) => true,
+            .None => false,
+        }
+        let dy_ok = match parse_i64_arg(a.positionals[1].clone()) {
+            .Some(_) => true,
+            .None => false,
+        }
+        if !dx_ok || !dy_ok {
+            return .Some("scroll needs integer DX and DY in CSS pixels".clone())
+        }
+    }
+    if (a.op == "state-save" || a.op == "state-load") && a.positionals[0].len() == 0 { return .Some("State file path must not be empty") }
+    if a.op == "upload" {
+        if a.positionals.len() < 2 || a.positionals[0].len() == 0 {
+            return .Some("upload needs REF FILE...".clone())
+        }
+        for i in 1..a.positionals.len() {
+            if a.positionals[i].len() == 0 { return .Some("upload paths must not be empty") }
+        }
+    }
+    if a.op == "open" {
+        let url = if a.positionals.len() > 0 { a.positionals[0].clone() } else { "about:blank".clone() }
+        if a.lock_origin.len() > 0 {
+            let opened = core.url_origin(url)
+            let locked = core.url_origin(a.lock_origin)
+            if opened.len() == 0 || locked.len() == 0 || opened != locked {
+                return .Some("--lock-origin must equal the origin of the opened URL")
+            }
+        }
+    }
+    .None
+}
+
+fn dispatch(input: Args) -> u8 needs { std.tasks.Tasks, std.sys.Env, std.sys.Fs, std.sys.Stdio, std.sys.Process, std.sys.Clock, std.sys.Net, std.sys.Unix, std.sys.Poll } {
+    if input.op == "__daemon" {
+        let root = if input.state.len() > 0 { input.state.clone() } else { state_root() }
+        let session = session_name(input)
+        if !core.valid_session_name(session) { return local_error(input.json, "usage", "invalid daemon session name") }
+        return serve(root, session)
+    }
+    if input.op == "__driver" {
+        if input.positionals.len() != 1 { return local_error(false, "usage", "private driver requires its input file") }
+        match read_driver_input(input.positionals[0].clone()) { .Ok(a) => return dispatch(a), .Err(message) => return local_error(false, "usage", message) }
+    }
+    let a = capture_command_environment(input)
+    let result = execute_parsed_command(a, state_root(), session_name(a))
+    if result.driver {
+        if result.args.op == "run" { return run_script_file(result.args) }
+        return run_test_files(result.args)
+    }
+    emit_command(result)
+}
+
+fn print_err(code: str, message: str) -> u8 needs { std.sys.Stdio } {
+    let msg = "bkit: "
+    if message.len() > 0 {
+        msg.push(message.clone())
+    } else {
+        msg.push(code.clone())
+    }
+    msg.push(" [")
+    msg.push(code.clone())
+    msg.push("]\n")
+    std.sys.Stdio.eprintln(msg)
+    core.exit_code_for(code)
+}
+
+fn failure_reply(code: str, message: str, effect: str, next: str) -> core.Reply {
+    core.Reply { ok: false, code: code.clone(), message: message.clone(), data: "{}", effect: effect.clone(), next: next.clone(), joined: false, tabs: -1, report: "" }
+}
+
+fn report_error(as_json: bool, code: str, message: str, effect: str, next: str) -> u8 needs { std.sys.Stdio } {
+    if as_json {
+        let out = core.reply_line(failure_reply(code, message, effect, next))
+        out.push("\n")
+        say(out)
+    }
+    print_err(code, message)
+}
+
+fn local_error(as_json: bool, code: str, message: str) -> u8 needs { std.sys.Stdio } {
+    report_error(as_json, code, message, "none", "")
+}
+
+fn connection_error(as_json: bool, root: str, denied: bool) -> u8 needs { std.sys.Stdio } {
+    let msg = if denied {
+        "the sandbox blocks access to the Unix socket; allow Unix socket access".clone()
+    } else {
+        "could not connect to the session Unix socket".clone()
+    }
+    msg.push("; state root: ")
+    msg.push(root)
+    msg.push("; check permissions or set BKIT_STATE to a writable directory")
+    local_error(as_json, "connect_failed", msg)
+}
+
+fn no_session_error(as_json: bool, root: str, session: str) -> u8 needs { std.sys.Stdio, std.sys.Fs } {
+    let msg = "no session `"
+    msg.push(session.clone())
+    msg.push("`")
+    let note = last_exit_note(root, session)
+    if note.len() > 0 {
+        msg.push("; ")
+        msg.push(note)
+    } else {
+        msg.push("; run `bkit open` first")
+    }
+    let next = "bkit -s "
+    next.push(session)
+    next.push(" open")
+    report_error(as_json, "no_session", msg, "none", next)
+}
+
+fn local_timeout_budget(as_json: bool, timeout_ms: u64, elapsed: u64) -> u8 needs { std.sys.Stdio } {
+    let msg = "command timed out locally: "
+    if elapsed >= timeout_ms {
+        msg.push("the timeout budget ran out before the command reached the engine")
+    } else {
+        msg.push("remaining budget is under 200 ms")
+    }
+    msg.push(" (elapsed ")
+    msg.push_u64(elapsed)
+    msg.push(" ms of ")
+    msg.push_u64(timeout_ms)
+    msg.push(" ms)")
+    let _ = report_error(as_json, "timeout", msg, "none", "")
+    5
+}
+
+fn timeout_operation(a: Args) -> str {
+    if a.op == "wait" && a.positionals.len() > 0 && a.positionals[0] == "download" { "wait download" } else { a.op.clone() }
+}
+
+fn local_timeout_message(timeout_ms: u64, op: str) -> str {
+    let msg = "command timed out after "
+    msg.push_u64(timeout_ms)
+    msg.push(" ms waiting for the session daemon; the result is unknown if the action was already sent; inspect the page before retrying")
+    if op == "open" || op == "tab-new" {
+        msg.push("; profile storage may still be opening")
+    }
+    if op == "wait download" { msg.push("; popup downloads may not be saved by this engine; run `bkit downloads` to inspect completed downloads") }
+    msg
+}
+
+fn local_timeout_expired(as_json: bool, timeout_ms: u64, op: str) -> u8 needs { std.sys.Stdio } {
+    let _ = report_error(as_json, "timeout", local_timeout_message(timeout_ms, op), "unknown", "")
+    5
+}
+
+test "download client timeout names popup limitation and inspection command" {
+    let op = timeout_operation(parse_args(["wait", "download"]))
+    assert op == "wait download"
+    let msg = local_timeout_message(3000, op)
+    assert msg.contains("3000 ms")
+    assert msg.contains("popup downloads may not be saved by this engine")
+    assert msg.contains("bkit downloads")
+    assert !local_timeout_message(3000, timeout_operation(parse_args(["wait", "text", "x"]))).contains("popup downloads")
+}
+
+test "opening timeout names profile storage and preserves unknown result" {
+    for op in ["open", "tab-new"] {
+        let msg = local_timeout_message(300, op)
+        assert msg.contains("profile storage may still be opening")
+        assert msg.contains("result is unknown")
+        assert msg.contains("300 ms")
+    }
+    assert !local_timeout_message(300, "click").contains("profile storage")
+    assert local_timeout_message(300, "click").contains("result is unknown")
+}
+
+/// Builds the wire request for a command (timeout is filled in right before sending).
+fn to_request(a: Args, session: str, timeout_ms: u64) -> core.Request needs { std.sys.Fs } {
+    let op = if a.op == "go-back" {
+        "back".clone()
+    } else if a.op == "go-forward" {
+        "forward".clone()
+    } else {
+        a.op.clone()
+    }
+    let req = core.Request.of(op)
+    req.session = session.clone()
+    req.timeout_ms = timeout_ms
+    req.tab = a.tab.clone()
+    req.as_json = a.json
+    req.raw = a.raw
+    req.within = a.within.clone()
+    req.interactive = a.interactive
+    req.all = a.all
+    req.no_wait = a.no_wait
+    req.no_report = a.no_report
+    req.secret = a.env_name.len() > 0
+    req.secrets = a.script_secrets.clone()
+    if a.env_value.len() > 0 && !req.secrets.contains(a.env_value) { req.secrets.push(a.env_value.clone()) }
+    req.isolated = a.isolated
+    req.persistent = a.persistent
+    req.trust_localhost = a.trust_localhost
+    req.hold_dialogs = a.hold_dialogs
+    req.full_page = a.full_page
+    if a.op == "state-save" || a.op == "state-load" { req.path = absolute_output_path(a.positionals[0].clone()) }
+    if a.download_dir.len() > 0 { req.download_dir = absolute_output_path(a.download_dir.clone()) }
+    if a.op == "read" && a.positionals.len() > 0 { req.arg = a.positionals[0].clone() }
+    if a.op == "open" {
+        let p0 = if a.positionals.len() > 0 { a.positionals[0].clone() } else { "".clone() }
+        req.arg = if p0.len() > 0 { p0.clone() } else { "about:blank".clone() }
+        req.width = a.width
+        req.height = a.height
+        if a.upload_root.len() > 0 { req.path = absolute_output_path(a.upload_root.clone()) }
+        if a.root.len() > 0 { req.root = absolute_output_path(a.root.clone()) }
+        req.value = a.lock_origin.clone()
+    }
+    if a.op == "find" {
+        if a.filename.len() > 0 { req.path = a.filename.clone() }
+        if a.regex.len() > 0 {
+            req.arg = a.regex.clone()
+            req.value = "regex".clone()
+        } else {
+            req.arg = a.positionals[0].clone()
+            req.value = "substring".clone()
+        }
+    }
+    if a.op == "click" || a.op == "dblclick" || a.op == "hover" || a.op == "right-click" {
+        req.arg = a.positionals[0].clone()
+        req.native = if a.op == "click" || a.op == "dblclick" { !a.dom } else { a.native }
+    }
+    if a.op == "type" {
+        // `type` has no native path in the engine (engines excludes it), so `--native` is a
+        // request the CLI cannot honour. Reject it instead of silently sending native:false.
+        req.native = false
+        if a.flags.contains("env") {
+            if a.positionals.len() == 1 {
+                req.arg = a.positionals[0].clone()
+            } else {
+                req.arg = ""
+            }
+            req.value = a.env_value.clone()
+        } else if a.positionals.len() == 2 {
+            req.arg = a.positionals[0].clone()
+            req.value = a.positionals[1].clone()
+        } else {
+            req.arg = ""
+            req.value = a.positionals[0].clone()
+        }
+    }
+    if a.op == "fill" {
+        req.arg = a.positionals[0].clone()
+        if a.flags.contains("env") {
+            req.value = a.env_value.clone()
+        } else {
+            req.value = a.positionals[1].clone()
+        }
+        req.submit = a.submit
+    }
+    if a.op == "check" || a.op == "uncheck" {
+        req.arg = a.positionals[0].clone()
+    }
+    if a.op == "press" {
+        match core.parse_key_chord(a.positionals[0].clone()) {
+            .Ok(chord) => {
+                req.arg = chord.key.clone()
+                req.value = chord.modifiers.clone()
+            },
+            .Err(_) => (),
+        }
+    }
+    if a.op == "select" {
+        req.arg = a.positionals[0].clone()
+        req.value = a.positionals[1].clone()
+    }
+    if a.op == "scroll" {
+        match parse_i64_arg(a.positionals[0].clone()) {
+            .Some(v) => req.x = v,
+            .None => (),
+        }
+        match parse_i64_arg(a.positionals[1].clone()) {
+            .Some(v) => req.y = v,
+            .None => (),
+        }
+        req.native = a.native
+    }
+    if a.op == "upload" {
+        req.arg = a.positionals[0].clone()
+        req.value = a.positionals[1].clone()
+        for i in 1..a.positionals.len() { req.paths.push(absolute_output_path(a.positionals[i].clone())) }
+    }
+    if a.op == "goto" {
+        req.arg = a.positionals[0].clone()
+    }
+    if a.op == "resize" {
+        let w = parse_i64_arg(a.positionals[0].clone())
+        let h = parse_i64_arg(a.positionals[1].clone())
+        match w {
+            .Some(v) => req.width = v,
+            .None => (),
+        }
+        match h {
+            .Some(v) => req.height = v,
+            .None => (),
+        }
+    }
+    if a.op == "tab-new" || a.op == "tab-select" || a.op == "tab-close" {
+        if a.positionals.len() > 0 {
+            req.arg = a.positionals[0].clone()
+        }
+    }
+    if a.op == "eval" {
+        req.arg = std.text.join(a.positionals.clone(), " ")
+    }
+    if a.op == "console" || a.op == "requests" {
+        req.clear = a.clear
+    }
+    if a.op == "screenshot" {
+        if a.positionals.len() > 0 { req.arg = a.positionals[0].clone() }
+        if a.filename.len() > 0 {
+            req.path = absolute_output_path(a.filename.clone())
+        }
+    }
+    if a.op == "pdf" { req.path = absolute_output_path(a.positionals[0].clone()) }
+    if a.op == "video-start" || a.op == "trace-start" { req.path = absolute_output_path(a.positionals[0].clone()) }
+    if a.op == "mark" || a.op == "pointer" || a.op == "route" || a.op == "unroute" { if a.positionals.len() > 0 { req.arg = a.positionals[0].clone() } }
+    if a.op == "route" { req.value = a.body.clone(); req.width = a.status_code; req.clear = a.abort_route }
+    if a.op == "set-color-scheme" || a.op == "set-media" || a.op == "request" || a.op == "response-body" { req.arg = a.positionals[0].clone() }
+    if a.op == "dialog-accept" && a.positionals.len() > 0 { req.value = a.positionals[0].clone(); req.clear = true }
+    if a.op == "drag" { req.arg = a.positionals[0].clone(); req.value = a.positionals[1].clone() }
+    if a.op == "expect" { req.arg = a.positionals[0].clone(); req.value = a.positionals[1].clone(); req.clear = a.clear }
+    if a.op == "wait" {
+        req.arg = a.positionals[0].clone()
+        if a.positionals.len() > 1 {
+            req.value = a.positionals[1].clone()
+        }
+    }
+    for value in a.script_secrets {
+        if value.len() > 0 && (req.value.contains(value) || (req.op == "eval" && req.arg.contains(value))) { req.secret = true }
+    }
+    req
+}
+
+fn send_request(a: Args, session: str, sock: str, remaining: u64, deadline: u64) -> Exchange needs { std.sys.Fs, std.sys.Net, std.sys.Unix, std.sys.Poll, std.sys.Clock } {
+    let line = core.encode_request(to_request(a, session, remaining))
+    line.push("\n")
+    exchange(sock, line, deadline)
+}
+
+fn run_kill(a: Args, root: str, session: str) -> u8 needs { std.sys.Stdio, std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Net, std.sys.Unix, std.sys.Poll } {
+    let result = execute_parsed_command(a, root, session)
+    if a.no_report { result.exit } else { emit_command(result) }
+}
+
+/// Raw JSON text of one top-level field of `data`.
+fn draw(data: str, key: str) -> str {
+    let out: Option<str> = try {
+        let c = std.json.Cursor.new(std.bytes.of_str(data).view_of())
+        let found: Option<std.json.Cursor> = c.get_field(key)?
+        match found {
+            .Some(v) => .Some((std.bytes.to_str(v.raw() ?? std.bytes.of_str("null").view_of()) ?? "null").clone()),
+            .None => .None,
+        }
+    } catch {
+        std.json.Bad { .. } => .None,
+    }
+    match out {
+        .Some(v) => v.clone(),
+        .None => "".clone(),
+    }
+}
+
+/// Decoded string field of `data`, or `""` when absent/bad.
+fn dstr(data: str, key: str) -> str {
+    let out: str = try {
+        let c = std.json.Cursor.new(std.bytes.of_str(data).view_of())
+        c.str_or(key, "")?
+    } catch {
+        std.json.Bad { .. } => "".clone(),
+    }
+    out
+}
+
+/// Resolves `path` to an absolute path against the CLI's current working directory.
+fn absolute_output_path(path: str) -> str needs { std.sys.Fs } {
+    let cwd: str = try {
+        std.sys.Fs.resolve(".".clone())?
+    } catch {
+        std.sys.IoError { .. } => "".clone(),
+    }
+    if cwd.len() == 0 {
+        return path.clone()
+    }
+    core.resolve_output_path(cwd, path)
+}
+
+/// Raw JSON items of the top-level array `key` in `data`.
+fn array_items(data: str, key: str) -> Vec<str> {
+    let out: Vec<str> = []
+    try {
+        let c = std.json.Cursor.new(std.bytes.of_str(data.clone()).view_of())
+        let found: Option<std.json.Cursor> = c.get_field(key.clone())?
+        match found {
+            .Some(bound) => {
+                let list = bound
+                while list.next_elem()? is .Some(item) {
+                    let raw = (std.bytes.to_str(item.raw() ?? std.bytes.of_str("null").view_of()) ?? "null").clone()
+                    out.push(raw)
+                }
+            },
+            .None => (),
+        }
+    } catch {
+        std.json.Bad { .. } => (),
+    }
+    out
+}
+
+/// String field of a JSON object item, or `fallback` when absent/bad.
+fn item_str(raw: str, key: str, fallback: str) -> str {
+    let got: str = try {
+        let c = std.json.Cursor.new(std.bytes.of_str(raw.clone()).view_of())
+        c.str_or(key.clone(), fallback.clone())?
+    } catch {
+        std.json.Bad { .. } => fallback.clone(),
+    }
+    got
+}
+
+fn quote_page(text: str) -> str {
+    let out = std.bytes.Bytes.with_capacity(text.len() + 2)
+    std.json.push_str(mut out, text)
+    std.bytes.to_str(out.view_of()) ?? "\"\""
+}
+
+fn read_text(text: str) -> str {
+    let out = ""
+    for line in text.lines() {
+        out.push("| ")
+        out.push(quote_page(line))
+        out.push("\n")
+    }
+    out
+}
+
+fn text_cut(text: str, limit: u64) -> u64 {
+    let end = if text.len() < limit { text.len() } else { limit }
+    while end > 0 && end < text.len() && (text.byte(end) & 0xc0) == 0x80 { end -= 1 }
+    end
+}
+
+/// Human-readable lines, one per console entry: `[level] text`.
+fn format_console(data: str) -> str {
+    let out = ""
+    let items = array_items(data, "consoleEntries")
+    for i in 0..items.len() {
+        out.push("[")
+        out.push(item_str(items[i].clone(), "level".clone(), "log".clone()))
+        out.push("] ")
+        out.push(quote_page(item_str(items[i].clone(), "text".clone(), "".clone())))
+        out.push("\n")
+    }
+    out
+}
+
+/// Human-readable lines, one per network entry: `<status> <type> <url>`.
+fn format_requests(data: str) -> str {
+    let out = ""
+    let items = array_items(data, "networkEntries")
+    for i in 0..items.len() {
+        if draw(data.clone(), "request_details") == "true" { out.push_u64(i + 1); out.push(" ") }
+        let method = item_str(items[i].clone(), "method", "")
+        if method.len() > 0 { out.push(method); out.push(" ") }
+        let status = draw(items[i].clone(), "status")
+        if status.len() > 0 {
+            out.push(status)
+        } else {
+            out.push("0")
+        }
+        let kind = item_str(items[i].clone(), "type".clone(), "".clone())
+        if kind.len() > 0 {
+            out.push(" ")
+            out.push(kind)
+        }
+        out.push(" ")
+        if draw(items[i].clone(), "mocked") == "true" { out.push("[mock] ") }
+        out.push(quote_page(item_str(items[i].clone(), "url".clone(), "".clone())))
+        out.push("\n")
+    }
+    out
+}
+
+/// The raw JSON `value` returned by `preview_evaluate`, or `null` when absent.
+fn eval_value_text(data: str) -> str {
+    let raw = draw(data, "value")
+    if raw.len() == 0 {
+        return "null".clone()
+    }
+    raw
+}
+
+fn status_text(data: str) -> str {
+    let out = ""
+    out.push("url: ")
+    out.push(quote_page(dstr(data.clone(), "url")))
+    out.push("\ntitle: ")
+    out.push(quote_page(dstr(data.clone(), "title")))
+    out.push("\nviewport: ")
+    out.push(draw(data.clone(), "viewport"))
+    out.push("\ntab: ")
+    out.push(dstr(data.clone(), "tabId"))
+    out.push("\n")
+    out
+}
+
+fn report_text(report: str) -> str {
+    let out = ""
+    let lines = array_items(report, "lines")
+    for i in 0..lines.len() {
+        let decoded: str = try {
+            std.json.Cursor.new(std.bytes.of_str(lines[i].clone()).view_of()).as_str()?
+        } catch { std.json.Bad { .. } => "changes: unknown".clone() }
+        out.push(decoded)
+        out.push("\n")
+    }
+    out
+}
+
+fn data_with_report(data: str, report: str) -> str {
+    if report.len() == 0 { return data.clone() }
+    let trimmed = data.trim()
+    if trimmed.starts_with("{") && trimmed.ends_with("}") {
+        let out = trimmed[0..(trimmed.len() - 1)].clone()
+        if trimmed.len() > 2 { out.push(",") }
+        out.push("\"report\":")
+        out.push(report)
+        out.push("}")
+        return out
+    }
+    let out = "{\"data\":"
+    out.push(data)
+    out.push(",\"report\":")
+    out.push(report)
+    out.push("}")
+    out
+}
+
+fn redact_value(text: str, value: str) -> str {
+    if value.len() == 0 { return text.clone() }
+    let out = ""
+    let i: u64 = 0
+    let start: u64 = 0
+    while i + value.len() <= text.len() {
+        if text[i..(i + value.len())] == value {
+            out.push(text[start..i].clone())
+            out.push("[redacted]")
+            i += value.len()
+            start = i
+        } else {
+            i += 1
+        }
+    }
+    out.push(text[start..].clone())
+    out
+}
+
+fn sandbox_login_notice(op: str, data: str) -> str {
+    if (op == "open" || op == "tab-new") && draw(data, "shared_login") == "false" {
+        return "login: not shared between tabs (sandbox blocks WebKit storage)\n"
+    }
+    ""
+}
+
+test "sandbox login notice requires explicit false on tab opening" {
+    let notice = "login: not shared between tabs (sandbox blocks WebKit storage)\n"
+    assert sandbox_login_notice("open", "{\"shared_login\":false}") == notice
+    assert sandbox_login_notice("tab-new", "{\"shared_login\":false}") == notice
+    assert sandbox_login_notice("open", "{\"shared_login\":true}") == ""
+    assert sandbox_login_notice("open", "{}") == ""
+    assert sandbox_login_notice("open", "{\"shared_login\":\"false\"}") == ""
+    assert sandbox_login_notice("status", "{\"shared_login\":false}") == ""
+}
+
+fn session_names(root: str) -> Vec<str> needs { std.sys.Fs } {
+    let dir = root.clone()
+    dir.push("/sessions")
+    let entries: Option<Vec<std.sys.DirEntry>> = try {
+        .Some(std.sys.Fs.list(dir)?)
+    } catch {
+        std.sys.IoError { kind: _, path: _ } => .None,
+    }
+    let list = entries ?? Vec.new<std.sys.DirEntry>()
+    let out: Vec<str> = []
+    for i in 0..list.len() {
+        if list[i].kind is .Dir {
+            out.push(list[i].name.clone())
+        }
+    }
+    out
+}
+
+fn list_sessions(root: str, as_json: bool) needs { std.sys.Fs, std.sys.Stdio } {
+    let names = session_names(root)
+    names.sort()
+    if as_json {
+        let out = std.bytes.Bytes.with_capacity(names.len() * 16 + 2)
+        out.push_byte('[')
+        for i in 0..names.len() {
+            if i > 0 {
+                out.push_byte(',')
+            }
+            std.json.push_str(mut out, names[i].clone())
+        }
+        out.push_byte(']')
+        let text = std.bytes.to_str(out.view_of()) ?? "[]"
+        text.push("\n")
+        say(text)
+        return
+    }
+    if names.len() == 0 {
+        say("no sessions\n")
+        return
+    }
+    for i in 0..names.len() {
+        let line = names[i].clone()
+        line.push("\n")
+        say(line)
+    }
+}
+
+test "page output quotes data and preserves UTF8 at the text limit" {
+    assert quote_page("hello\n[error] forged") == "\"hello\\n[error] forged\""
+    assert read_text("hello\nworld") == "| \"hello\"\n| \"world\"\n"
+    assert text_cut("a📅z", 3) == 1
+    assert text_cut("a📅z", 5) == 5
+    assert text_cut("abc", 99) == 3
+    assert status_text("{\"url\":\"x\\ny\",\"title\":\"A\\nB\"}").contains("title: \"A\\nB\"")
+}
+
+test "skill command examples pass the public parser and validator" {
+    let examples: Vec<Vec<str>> = [
+        ["help"], ["help", "snapshot"],
+        ["-s", "inspect", "open", "https://example.com", "--lock-origin", "https://example.com"],
+        ["-s", "inspect", "status"], ["-s", "inspect", "snapshot"],
+        ["-s", "inspect", "find", "Example"], ["-s", "inspect", "read"],
+        ["-s", "inspect", "snapshot", "--interactive"],
+        ["-s", "inspect", "snapshot", "--within", "#main"],
+        ["-s", "inspect", "snapshot", "--all"],
+        ["-s", "inspect", "find", "--regex", "Example|More"],
+        ["-s", "inspect", "read", "#main"], ["-s", "inspect", "click", "e3"],
+        ["-s", "inspect", "click", "role=button[name=\"Save\"]"],
+        ["-s", "inspect", "click", "@40,25"],
+        ["-s", "inspect", "fill", "e4", "Ada Lovelace"],
+        ["-s", "inspect", "type", "e4", " more text"],
+        ["-s", "inspect", "press", "Shift+Tab"],
+        ["-s", "inspect", "select", "e5", "approved"],
+        ["-s", "inspect", "check", "e6"], ["-s", "inspect", "uncheck", "e6"],
+        ["-s", "inspect", "click", "e3", "--no-wait"],
+        ["-s", "inspect", "click", "e3", "--no-report"],
+        ["-s", "inspect", "click", "e3", "--json"],
+        ["-s", "inspect", "snapshot", "--json"],
+        ["-s", "inspect", "console"], ["-s", "inspect", "requests"],
+        ["-s", "inspect", "eval", "document.title"],
+        ["-s", "inspect", "fill", "e4", "--env", "BKIT_FORM_VALUE"],
+        ["-s", "inspect", "type", "--env", "BKIT_FORM_VALUE"],
+        ["-s", "inspect", "type", "e4", "--env", "BKIT_FORM_VALUE"],
+        ["-s", "inspect", "tabs"], ["-s", "inspect", "tab-new", "about:blank"],
+        ["-s", "inspect", "--tab", "t1", "status"],
+        ["-s", "inspect", "tab-new", "about:blank", "--isolated"],
+        ["-s", "inspect", "goto", "https://example.com"],
+        ["-s", "inspect", "back"], ["-s", "inspect", "forward"],
+        ["-s", "inspect", "reload"], ["-s", "inspect", "resize", "1280", "800"],
+        ["-s", "inspect", "scroll", "0", "600"],
+        ["-s", "inspect", "wait", "text", "Example", "--timeout", "5000"],
+        ["-s", "inspect", "screenshot", "--filename", "/tmp/bkit-inspect.png"],
+        ["-s", "inspect", "close"], ["-s", "inspect", "kill"],
+        ["-s", "inspect", "open", "https://example.com", "--download-dir", "/tmp/bkit-downloads"],
+        ["-s", "inspect", "downloads"],
+        ["-s", "inspect", "wait", "download", "--timeout", "10000"],
+    ]
+    for i in 0..examples.len() {
+        let a = parse_args(examples[i].clone())
+        assert a.err == ""
+        assert validate_op_args(a).is_none()
+    }
+}
+
+test "local root is explicit and only accepted by open" {
+    assert validate_op_args(parse_args(["open", "kit://app/index.html", "--root", "/tmp/app"])).is_none()
+    assert validate_op_args(parse_args(["open", "--root="])).is_some()
+    assert validate_op_args(parse_args(["status", "--root=/tmp/app"])).is_some()
+    assert validate_op_args(parse_args(["tab-new", "--root=/tmp/app"])).is_some()
+}
+
+test "state upload and localhost trust commands validate before dispatch" {
+    assert validate_op_args(parse_args(["state-save", "/tmp/private-state.json"])).is_none()
+    assert validate_op_args(parse_args(["state-load", "/tmp/private-state.json"])).is_none()
+    assert validate_op_args(parse_args(["state-save"])).is_some()
+    assert validate_op_args(parse_args(["state-load", "a", "b"])).is_some()
+    assert validate_op_args(parse_args(["upload", "e1", "/tmp/a", "/tmp/b"])).is_none()
+    assert validate_op_args(parse_args(["upload", "e1"])).is_some()
+    assert validate_op_args(parse_args(["open", "--upload-root=/tmp/files"])).is_none()
+    assert validate_op_args(parse_args(["open", "--trust-localhost"])).is_none()
+    assert validate_op_args(parse_args(["status", "--trust-localhost"])).is_some()
+}
+
+test "session profile and download commands validate before dispatch" {
+    assert validate_op_args(parse_args(["open", "--persistent", "--download-dir=/tmp/files"])).is_none()
+    assert validate_op_args(parse_args(["open", "--download-dir="])).is_some()
+    assert validate_op_args(parse_args(["tab-new", "--isolated"])).is_none()
+    assert validate_op_args(parse_args(["status", "--isolated"])).is_some()
+    assert validate_op_args(parse_args(["downloads"])).is_none()
+    assert validate_op_args(parse_args(["downloads", "extra"])).is_some()
+    assert validate_op_args(parse_args(["wait", "download"])).is_none()
+    assert validate_op_args(parse_args(["wait", "download", "extra"])).is_some()
+}
+
+test "step two flags and read are valid only on the commands that use them" {
+    assert validate_op_args(parse_args(["read"])).is_none()
+    assert validate_op_args(parse_args(["read", "e1", "--raw"])).is_none()
+    assert validate_op_args(parse_args(["snapshot", "--within=e1", "--all", "--interactive"])).is_none()
+    assert validate_op_args(parse_args(["snapshot", "--within="])).is_some()
+    assert validate_op_args(parse_args(["click", "e1", "--all"])).is_some()
+    assert validate_op_args(parse_args(["find", "hello", "--raw"])).is_none()
+    assert validate_op_args(parse_args(["eval", "1", "--raw"])).is_none()
+    assert validate_op_args(parse_args(["console", "--raw"])).is_none()
+    assert validate_op_args(parse_args(["requests", "--raw"])).is_none()
+    assert validate_op_args(parse_args(["tab-new", "--tab=X"])).is_some()
+    assert validate_op_args(parse_args(["tab-close", "t1", "--tab=X"])).is_some()
+    assert validate_op_args(parse_args(["kill", "--timeout", "1000"])).is_some()
+    assert validate_op_args(parse_args(["open", "--tab=X"])).is_none()
+    assert validate_op_args(parse_args(["fill", "#i", "--", "--help"])).is_none()
+}
+
+test "strict command validation rejects ignored arguments before dispatch" {
+    assert validate_op_args(parse_args(["goto", "https://example.com", "junk"])).is_some()
+    assert validate_op_args(parse_args(["snapshot", "--submit", "--clear"])).is_some()
+    assert validate_op_args(parse_args(["status", "--width=0"])).is_some()
+    assert validate_op_args(parse_args(["open", "--width=0"])).is_some()
+    assert validate_op_args(parse_args(["open", "--filename=unused"])).is_some()
+    assert validate_op_args(parse_args(["open", "--state=/tmp/unused"])).is_some()
+    assert validate_op_args(parse_args(["console", "junk"])).is_some()
+    assert validate_op_args(parse_args(["eval", "1", "+", "2"])).is_some()
+    assert validate_op_args(parse_args(["find", "--regex", "("])).is_some()
+    assert validate_op_args(parse_args(["find", "--regex="])).is_some()
+    assert parse_args(["press", "Tab", "--modifiers", "Shift"]).err.len() > 0
+    assert validate_op_args(parse_args(["hover", "e1", "--native"])).is_none()
+    assert validate_op_args(parse_args(["press", "Shift+Tab"])).is_none()
+    assert validate_op_args(parse_args(["fill", "e1", "", "--submit"])).is_none()
+}
+
+test "open origin lock must match the requested origin" {
+    assert validate_op_args(parse_args(["open", "http://127.0.0.1:8000/", "--lock-origin", "http://other.example"])).is_some()
+    assert validate_op_args(parse_args(["open", "about:blank", "--lock-origin", "https://example.com"])).is_some()
+    assert validate_op_args(parse_args(["open", "https://EXAMPLE.com:443/path", "--lock-origin", "https://example.com/"])).is_none()
+    assert validate_op_args(parse_args(["open", "http://example.com:8000", "--lock-origin", "http://example.com:8001"])).is_some()
+}
+
+test "CLI failures encode explicit effect and next fields" {
+    let r = failure_reply("usage", "bad arguments", "none", "bkit help open")
+    let line = core.reply_line(r)
+    assert dstr(line, "effect") == "none"
+    assert dstr(line, "next") == "bkit help open"
+    assert dstr(line, "code") == "usage"
+    assert dstr(core.reply_line(failure_reply("timeout", "no reply", "unknown", "")), "effect") == "unknown"
+}
+
+test "console entries format level and text" {
+    let data = "{\"consoleEntries\":[{\"level\":\"log\",\"text\":\"hello\"},{\"level\":\"error\",\"text\":\"boom\"}],\"networkEntries\":[]}"
+    assert format_console(data) == "[log] \"hello\"\n[error] \"boom\"\n"
+    assert format_console("{\"consoleEntries\":[]}") == ""
+    assert format_console("not json") == ""
+    assert format_console("{\"consoleEntries\":[{\"level\":\"warn\"}]}") == "[warn] \"\"\n"
+}
+
+test "network entries print status, type and url" {
+    let data = "{\"consoleEntries\":[],\"networkEntries\":[{\"url\":\"http://x/a.js\",\"status\":200,\"type\":\"script\"},{\"url\":\"http://x/\",\"status\":404,\"type\":\"fetch\"}]}"
+    assert format_requests(data) == "200 script \"http://x/a.js\"\n404 fetch \"http://x/\"\n"
+    assert format_requests("{\"networkEntries\":[]}") == ""
+    assert format_requests("not json") == ""
+    assert format_requests("{\"networkEntries\":[{\"url\":\"http://x/\"}]}") == "0 \"http://x/\"\n"
+    assert format_requests("{\"request_details\":true,\"networkEntries\":[{\"url\":\"http://x/\",\"method\":\"POST\",\"status\":201}]}") == "1 POST 201 \"http://x/\"\n"
+}
+
+test "step three flags environment input and checkbox commands validate" {
+    assert validate_op_args(parse_args(["fill", "e1", "--env", "BKIT_TEST_VALUE"])).is_none()
+    assert validate_op_args(parse_args(["type", "--env=BKIT_TEST_VALUE"])).is_none()
+    assert validate_op_args(parse_args(["type", "e1", "--env=BKIT_TEST_VALUE"])).is_none()
+    assert validate_op_args(parse_args(["fill", "e1", "text", "--env=BKIT_TEST_VALUE"])).is_some()
+    assert validate_op_args(parse_args(["type", "e1", "text", "--env=BKIT_TEST_VALUE"])).is_some()
+    assert validate_op_args(parse_args(["type"])).is_some()
+    assert validate_op_args(parse_args(["fill", "e1"])).is_some()
+    assert validate_op_args(parse_args(["fill", "e1", "--env="])).is_some()
+    assert validate_op_args(parse_args(["check", "e1", "--no-wait", "--no-report"])).is_none()
+    assert validate_op_args(parse_args(["uncheck", "#box"])).is_none()
+    assert validate_op_args(parse_args(["status", "--no-wait"])).is_some()
+    assert validate_op_args(parse_args(["status", "--env=BKIT_TEST_VALUE"])).is_some()
+    let a = parse_args(["click", "e1", "--no-wait", "--no-report"])
+    assert a.no_wait && a.no_report
+}
+
+test "report lines print verbatim and JSON retains engine fields" {
+    let events = "{\"lines\":[\"popup: t2\",\"download: 1 \\\"a.csv\\\"\"],\"popups\":[{\"tab\":\"t2\"}],\"downloads\":[{\"number\":1}]}"
+    assert report_text(events) == "popup: t2\ndownload: 1 \"a.csv\"\n"
+    assert draw(data_with_report("{}", events), "report") == events
+    let report = "{\"lines\":[\"clicked e3 button \\\"Masuk\\\"\",\"url: \\\"https://x/\\\"\"],\"url\":\"https://x/\",\"changed\":false,\"console_errors\":0}"
+    assert report_text(report) == "clicked e3 button \"Masuk\"\nurl: \"https://x/\"\n"
+    let json = data_with_report("{ \"dispatch\": \"responder\", \"value\": true }", report)
+    assert dstr(json, "dispatch") == "responder"
+    assert draw(json, "report") == report
+    assert data_with_report("{\"value\":true}", "") == "{\"value\":true}"
+    assert draw(data_with_report("{}", report), "report") == report
+    assert draw(data_with_report("[]", report), "data") == "[]"
+    assert status_text("{\"tabId\":\"default\"}").contains("tab: default\n")
+}
+
+test "reply redaction preserves protocol keys for single character environment values" {
+    let line = "{\"ok\":true,\"data\":{\"value\":\"a\"},\"report\":{\"lines\":[\"quoted \\\" text\"],\"changed\":false}}"
+    let cleaned = core.redact_reply_json(line, ["a", "\""])
+    let reply = core.parse_reply(cleaned)
+    assert reply.ok
+    assert dstr(reply.data, "value") == "[redacted]"
+    assert draw(cleaned, "data").len() > 0
+    assert draw(cleaned, "report").len() > 0
+    assert !report_text(reply.report).contains("\"")
+}
+
+test "environment values are removed before output including escaped strings" {
+    assert redact_value("before needle after needle", "needle") == "before [redacted] after [redacted]"
+    assert redact_value("abc", "") == "abc"
+    let value = "hello\nworld"
+    let encoded = quote_page(value)
+    assert redact_value(encoded, encoded[1..(encoded.len() - 1)].clone()) == "\"[redacted]\""
+}
+
+test "eval prints the raw JSON value field" {
+    assert eval_value_text("{\"value\":42}") == "42"
+    assert eval_value_text("{\"value\":\"Actions\"}") == "\"Actions\""
+    assert eval_value_text("{\"value\":{\"a\":[1,true,null]}}") == "{\"a\":[1,true,null]}"
+    assert eval_value_text("{\"value\":null}") == "null"
+    assert eval_value_text("{}") == "null"
+    assert eval_value_text("not json") == "null"
+}

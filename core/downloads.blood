@@ -1,0 +1,121 @@
+namespace core
+
+pub fn quote_text(value: str) -> str {
+    let out = std.bytes.Bytes.new()
+    std.json.push_str(mut out, value)
+    std.bytes.to_str(out.view_of()) ?? "\"\""
+}
+
+pub struct Download {
+    number: u64,
+    tab: str,
+    name: str,
+    source: str,
+    path: str,
+    size: u64,
+    status: str,
+}
+
+pub struct Downloads {
+    items: Vec<Download>,
+    next_number: u64,
+}
+
+pub fn Downloads.new() -> Downloads { Downloads { items: [], next_number: 1 } }
+
+/// A suggested filename is page data and never a relative path.
+pub fn download_name(suggested: str) -> str {
+    let out = std.bytes.Bytes.with_capacity(suggested.len())
+    for i in 0..suggested.len() {
+        let b = suggested.byte(i)
+        if b == '/' || b == '\\' || b < 32 || b == 127 { out.push_byte('_') } else { out.push_byte(b) }
+    }
+    let name = std.bytes.to_str(out.view_of()) ?? ""
+    if name.len() == 0 || name == "." || name == ".." { "download" } else { name }
+}
+
+pub fn download_path(dir: str, number: u64, name: str) -> str {
+    let out = dir.clone()
+    out.push("/")
+    out.push_u64(number)
+    out.push("-")
+    out.push(download_name(name))
+    out
+}
+
+pub fn Downloads.started(mut d: Downloads, tab: str, source: str, suggested: str) -> u64 {
+    // preview_events can be replayed by a caller; a start must never allocate twice.
+    for i in 0..d.items.len() {
+        if d.items[i].source == source && d.items[i].tab == tab { return d.items[i].number }
+    }
+    let number = d.next_number
+    d.next_number = number + 1
+    d.items.push(Download { number, tab: tab.clone(), name: download_name(suggested), source: source.clone(), path: "", size: 0, status: "started" })
+    number
+}
+
+/// An opaque wait cursor counts completions, including downloads started before the wait.
+pub fn Downloads.completed_count(d: Downloads) -> u64 {
+    let count: u64 = 0
+    for i in 0..d.items.len() {
+        if d.items[i].status == "finished" { count = count + 1 }
+    }
+    count
+}
+
+pub fn Downloads.completed_after(d: Downloads, cursor: u64) -> bool {
+    d.completed_count() > cursor
+}
+
+pub fn Downloads.json(d: Downloads) -> str {
+    let out = std.bytes.Bytes.with_capacity(512)
+    let text = ""
+    out.push_str("{\"downloads\":[")
+    for i in 0..d.items.len() {
+        let item = d.items[i]
+        if i > 0 { out.push_byte(',') }
+        out.push_str("{\"number\":")
+        out.push_u64(item.number)
+        out.push_str(",\"name\":")
+        std.json.push_str(mut out, item.name.clone())
+        out.push_str(",\"size\":")
+        out.push_u64(item.size)
+        out.push_str(",\"status\":")
+        std.json.push_str(mut out, item.status.clone())
+        out.push_str(",\"path\":")
+        std.json.push_str(mut out, item.path.clone())
+        out.push_str(",\"tab\":")
+        std.json.push_str(mut out, item.tab.clone())
+        out.push_byte('}')
+        text.push_u64(item.number)
+        text.push(" ")
+        text.push(quote_text(item.name.clone()))
+        text.push(" ")
+        text.push_u64(item.size)
+        text.push(" bytes ")
+        text.push(item.status.clone())
+        text.push(" ")
+        text.push(quote_text(item.path.clone()))
+        text.push("\n")
+    }
+    if d.items.len() == 0 { text.push("No downloads\n") }
+    out.push_str("],\"text\":")
+    std.json.push_str(mut out, text)
+    out.push_byte('}')
+    std.bytes.to_str(out.view_of()) ?? "{}"
+}
+
+test "download names cannot escape and starts are deduplicated" {
+    assert download_name("../../evil\\file\n.csv") == ".._.._evil_file_.csv"
+    assert download_name("..") == "download"
+    assert download_path("/tmp/downloads", 3, "a.csv") == "/tmp/downloads/3-a.csv"
+    let d = Downloads.new()
+    assert d.started("t1", "/staging/random", "a.csv") == 1
+    assert d.started("t1", "/staging/random", "a.csv") == 1
+    assert d.items.len() == 1
+    assert !d.completed_after(0)
+    d.items[0].status = "finished"
+    assert d.completed_after(0)
+    assert !d.completed_after(1)
+    assert d.json().contains("finished")
+}

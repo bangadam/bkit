@@ -1,0 +1,414 @@
+namespace bkit
+
+struct PendingDialog { tab: str, description: str }
+
+/// Session-owned disk state. All engine work remains in the daemon's call order.
+pub struct SessionStore {
+    dir: str,
+    profile: str,
+    previous_profile: str,
+    persistent: bool,
+    prepared: bool,
+    download_dir: str,
+    staging_dir: str,
+    keep_downloads: bool,
+    downloads: core.Downloads,
+    error: str,
+    event_error: str,
+    popup_downloads: bool,
+    origins: Vec<str>,
+    login_supported: bool,
+    upload_root: str,
+    retired_profiles: Vec<str>,
+    dialogs: Vec<PendingDialog>,
+    privacy_documents: Vec<(str, str)>,
+    lines: Vec<str>,
+}
+
+pub fn SessionStore.new(root: str, name: str) -> SessionStore needs { std.sys.Fs } {
+    let dir = core.session_dir(root, name)
+    let file = dir.clone()
+    file.push("/profile")
+    let old: str = try { std.sys.Fs.read_text(file)?.trim().clone() } catch {
+        std.sys.IoError { .. } => "",
+        std.Malformed { .. } => "",
+    }
+    let staging = dir.clone()
+    staging.push("/download-staging")
+    let downloads = dir.clone()
+    downloads.push("/downloads")
+    SessionStore { dir, profile: "", previous_profile: if core.valid_profile_uuid(old) { old } else { "" }, persistent: false, prepared: false, download_dir: downloads, staging_dir: staging, keep_downloads: false, downloads: core.Downloads.new(), error: "", event_error: "", popup_downloads: false, origins: [], login_supported: false, upload_root: "", retired_profiles: [], dialogs: [], privacy_documents: [], lines: [] }
+}
+
+fn store_quote(value: str) -> str {
+    let out = std.bytes.Bytes.new()
+    std.json.push_str(mut out, value)
+    std.bytes.to_str(out.view_of()) ?? "\"\""
+}
+
+fn store_profile_file(store: SessionStore) -> str {
+    let path = store.dir.clone()
+    path.push("/profile")
+    path
+}
+
+fn store_random_uuid() -> str needs { std.sys.Fs } fails { std.sys.IoError } {
+    let fd = std.sys.Fs.open("/dev/urandom", .Read)?
+    defer std.sys.Fs.close_quiet(move fd)
+    let bytes = std.bytes.Bytes.with_capacity(16)
+    while bytes.len() < 16 {
+        let got = std.sys.Fs.read_some_max(fd, mut bytes, 16 - bytes.len())?
+        if got == 0 { return "" }
+    }
+    core.profile_uuid(std.bytes.Bytes.into_vec(move bytes))
+}
+
+fn store_remove_arguments(id: str) -> str {
+    let args = "{\"remove\":"
+    args.push(store_quote(id))
+    args.push("}")
+    args
+}
+
+test "profile removal uses only the pinned schema arguments" {
+    assert store_remove_arguments("00010203-0405-4f07-bf09-0a0b0c0d0e0f") == "{\"remove\":\"00010203-0405-4f07-bf09-0a0b0c0d0e0f\"}"
+}
+
+/// The engine already retries profile release and removal for up to five seconds each.
+/// preview_profiles does not accept timeoutMs; this budget bounds only our response wait.
+fn store_remove_profile(mut engine: core.Engine, id: str) -> bool needs { std.sys.Poll, std.sys.Process, std.sys.Clock } {
+    if !core.valid_profile_uuid(id) { return false }
+    match engine.call("preview_profiles", store_remove_arguments(id), 11000) {
+        .Got { reply } => reply.ok,
+        .Dead => false,
+        .TimedOut => false,
+    }
+}
+
+/// First open chooses storage policy; later opens may not silently change it.
+pub fn store_prepare(mut store: SessionStore, mut engine: core.Engine, persistent: bool, download_dir: str) -> bool needs { std.sys.Poll, std.sys.Fs, std.sys.Process, std.sys.Clock } {
+    store.error = ""
+    if store.prepared {
+        if (persistent && !store.persistent) || (download_dir.len() > 0 && download_dir != store.download_dir) {
+            store.error = "Session storage is already configured; use a separate session"
+            return false
+        }
+        return true
+    }
+    if store.previous_profile.len() > 0 && !persistent {
+        if !store_remove_profile(mut engine, store.previous_profile.clone()) {
+            store.error = "Cannot remove the previous session profile; it may still be in use"
+            return false
+        }
+        store.previous_profile = ""
+    }
+    let prepared: bool = try {
+        let id = if persistent && store.previous_profile.len() > 0 { store.previous_profile.clone() } else { store_random_uuid()? }
+        if id.len() == 0 {
+            false
+        } else {
+            let file = store_profile_file(store)
+            // Remove first so an old permissive file cannot retain its mode.
+            try { std.sys.Fs.remove(file.clone())? } catch { std.sys.IoError { .. } => () }
+            let fd = std.sys.Fs.open_mode_os(std.path.OsPath.from_str(file), .CreateNew, 384)?
+            let wrote: bool = try { std.sys.Fs.write_all(fd, std.bytes.of_str(id.clone()).view_of())?; true } catch { std.sys.IoError { .. } => false }
+            std.sys.Fs.close_quiet(move fd)
+            if wrote {
+                store.profile = id
+                if download_dir.len() > 0 {
+                    std.sys.Fs.make_dir_all(download_dir.clone())?
+                    store.download_dir = std.sys.Fs.resolve(download_dir)?
+                    store.keep_downloads = true
+                } else {
+                    try { std.sys.Fs.remove_tree(store.download_dir.clone())? } catch { std.sys.IoError { .. } => () }
+                    std.sys.Fs.create_dir_mode(store.download_dir.clone(), 448)?
+                }
+                try { std.sys.Fs.remove_tree(store.staging_dir.clone())? } catch { std.sys.IoError { .. } => () }
+                std.sys.Fs.create_dir_mode(store.staging_dir.clone(), 448)?
+                store.persistent = persistent
+                store.prepared = true
+                true
+            } else { false }
+        }
+    } catch { std.sys.IoError { .. } => false }
+    if !prepared { store.error = "Cannot prepare private session storage" }
+    prepared
+}
+
+pub fn store_open_arguments(store: SessionStore, url: str, isolated: bool) -> Vec<(str, str)> {
+    let pairs: Vec<(str, str)> = []
+    if core.tab_uses_profile(url, isolated) { pairs.push(("profile", store_quote(store.profile.clone()))) }
+    pairs.push(("popups", "true"))
+    pairs.push(("downloadDirectory", store_quote(store.staging_dir.clone())))
+    pairs
+}
+
+/// Finish through an exclusive copy. Neither existing files nor symlinks are overwritten.
+fn store_finish(mut store: SessionStore, tab: str, source: str) needs { std.sys.Fs } {
+    for i in 0..store.downloads.items.len() {
+        if store.downloads.items[i].tab != tab || store.downloads.items[i].source != source || store.downloads.items[i].status != "started" { continue }
+        let item = store.downloads.items[i].clone()
+        let prefix = store.staging_dir.clone()
+        prefix.push("/")
+        if !source.starts_with(prefix) || source[prefix.len()..source.len()].contains("/") || source.contains("/../") {
+            store.downloads.items[i].status = "failed"
+            return
+        }
+        // A monotonically increasing number is reserved for every collision, too.
+        for attempt in 0..10000 {
+            let dest = core.download_path(store.download_dir.clone(), store.downloads.items[i].number, item.name.clone())
+            let copied: bool = try {
+                let _ = std.sys.Fs.copy_file_with(source.clone(), dest.clone(), std.sys.CopyOptions { overwrite: .FailIfExists, mode: .Preserve })?
+                true
+            } catch { std.sys.IoError { .. } => false }
+            if copied {
+                let size: u64 = try { std.sys.Fs.stat(dest.clone())?.len } catch { std.sys.IoError { .. } => 0 }
+                store.downloads.items[i].path = dest.clone()
+                store.downloads.items[i].size = size
+                store.downloads.items[i].status = "finished"
+                try { std.sys.Fs.remove(source.clone())? } catch { std.sys.IoError { .. } => () }
+                let line = "download: "
+                line.push_u64(store.downloads.items[i].number)
+                line.push(" ")
+                line.push(core.quote_text(item.name.clone()))
+                line.push(" saved to ")
+                line.push(core.quote_text(dest))
+                store.lines.push(line)
+                return
+            }
+            let exists: bool = try { std.sys.Fs.exists(dest)? } catch { std.sys.IoError { .. } => false }
+            if !exists { break }
+            store.downloads.items[i].number = store.downloads.next_number
+            store.downloads.next_number = store.downloads.next_number + 1
+        }
+        store.downloads.items[i].status = "failed"
+        return
+    }
+}
+
+/// Accepts the result object returned by preview_events, whose events are drained once.
+pub fn store_events(mut store: SessionStore, data: str) -> Vec<str> needs { std.sys.Fs } {
+    let popups: Vec<str> = []
+    try {
+        let c = std.json.Cursor.new(std.bytes.of_str(data).view_of())
+        let events = c.get_field("events")? ?? c
+        {
+            loop {
+                let next = events.next_elem()?
+                if next is .None { break }
+                if next is .Some(event) {
+                    let kind = event.str_or("type", "")?
+                    let tab = event.str_or("tabId", "")?
+                    if event.get_field("data")? is .Some(body) {
+                        if kind == "navigation.finished" {
+                            login_record_origin(mut store, body.str_or("url", "")?)
+                        } else if kind == "popup.opened" {
+                            let id = body.str_or("tabId", "")?
+                            if id.len() > 0 && !popups.contains(id.clone()) {
+                                popups.push(id.clone())
+                                login_record_origin(mut store, body.str_or("url", "")?)
+                                let line = "popup: "
+                                line.push(core.quote_text(id))
+                                line.push(" ")
+                                line.push(core.quote_text(body.str_or("url", "")?))
+                                store.lines.push(line)
+                                if !store.popup_downloads { store.lines.push("popup downloads are not saved by this engine") }
+                            }
+                        } else if kind == "dialog.opened" {
+                            let description = "pending "
+                            description.push(body.str_or("kind", "JavaScript")?)
+                            description.push(" dialog: ")
+                            description.push(core.quote_text(body.str_or("message", "")?))
+                            store.dialogs.push(PendingDialog { tab: tab.clone(), description: description.clone() })
+                            store.lines.push(description)
+                        } else if kind == "dialog" {
+                            store_clear_dialog(mut store, tab)
+                        } else if kind == "download.started" {
+                            let path = body.str_or("path", "")?
+                            if path.len() > 0 { let _ = store.downloads.started(tab, path, body.str_or("suggestedName", "")?) }
+                        } else if kind == "download.finished" {
+                            store_finish(mut store, tab, body.str_or("path", "")?)
+                        } else if kind == "download.failed" {
+                            for i in 0..store.downloads.items.len() {
+                                if store.downloads.items[i].tab == tab && store.downloads.items[i].status == "started" { store.downloads.items[i].status = "failed" }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    } catch { std.json.Bad { .. } => {
+        store.event_error = "Engine event batch could not be read; popup and download state may be incomplete"
+        store.lines.push("events: unknown (malformed engine reply)".clone())
+    } }
+    popups
+}
+
+test "malformed event batch is retained as unknown rather than no events" {
+    provide { std.sys.Host } {
+        let store = SessionStore.new("/private/tmp/daemon5-unused", "unused")
+        let _ = store_events(mut store, "{}")
+        assert store.event_error.len() > 0
+        assert store.lines[0].contains("unknown")
+    }
+}
+
+test "store event downloads preserve existing files and quote popup data" {
+    provide { std.sys.Host } {
+        let root = "/tmp/bkit-store-"
+        root.push_u64(std.sys.Process.pid().to_u64())
+        root.push("-")
+        root.push_u64(std.sys.Clock.now())
+        let ran: bool = try {
+            std.sys.Fs.create_dir_mode(root.clone(), 448)?
+            defer { try { std.sys.Fs.remove_tree(root.clone())? } catch { std.sys.IoError { .. } => () } }
+            let dir = core.session_dir(root.clone(), "test")
+            std.sys.Fs.make_dir_all(dir.clone())?
+            let store = SessionStore.new(root, "test")
+            std.sys.Fs.create_dir_mode(store.download_dir.clone(), 448)?
+            std.sys.Fs.create_dir_mode(store.staging_dir.clone(), 448)?
+            let existing = core.download_path(store.download_dir.clone(), 1, "report.csv")
+            std.sys.write_text(existing.clone(), "keep me")?
+            let source = store.staging_dir.clone()
+            source.push("/source")
+            std.sys.write_text(source.clone(), "new bytes")?
+            let events = "{\"events\":[{\"type\":\"download.started\",\"tabId\":\"t1\",\"data\":{\"path\":"
+            events.push(store_quote(source.clone()))
+            events.push(",\"suggestedName\":\"report.csv\"}},{\"type\":\"download.finished\",\"tabId\":\"t1\",\"data\":{\"path\":")
+            events.push(store_quote(source))
+            events.push("}},{\"type\":\"popup.opened\",\"tabId\":\"t1\",\"data\":{\"tabId\":\"popup-1\",\"url\":\"https://example.test/\\nspoof\"}}]}")
+            let popups = store_events(mut store, events.clone())
+            assert popups.len() == 1
+            assert popups[0] == "popup-1"
+            assert std.sys.Fs.read_text(existing)? == "keep me"
+            assert store.downloads.items[0].number == 2
+            assert store.downloads.items[0].status == "finished"
+            assert std.sys.Fs.read_text(store.downloads.items[0].path.clone())? == "new bytes"
+            assert store.downloads.items[0].size == 9
+            assert store.lines[1].contains("\\nspoof")
+            assert !store.lines[1].contains("\n")
+            let _ = store_events(mut store, events)
+            assert store.downloads.items.len() == 1
+            assert store_downloads(store).contains("finished")
+            store.profile = "00010203-0405-4f07-bf09-0a0b0c0d0e0f"
+            store.prepared = true
+            store.keep_downloads = true
+            std.sys.write_text(store_profile_file(store), store.profile.clone())?
+            let download_dir = store.download_dir.clone()
+            let staging_dir = store.staging_dir.clone()
+            store_abandon_profile(mut store)
+            assert !std.sys.Fs.exists(store_profile_file(store))?
+            assert store.profile == ""
+            assert !store.prepared
+            assert store.keep_downloads
+            assert store.download_dir == download_dir
+            assert store.staging_dir == staging_dir
+            assert std.sys.Fs.exists(store.downloads.items[0].path.clone())?
+            true
+        } catch {
+            std.sys.IoError { .. } => false,
+            std.Malformed { .. } => false,
+        }
+        assert ran
+    }
+}
+
+pub fn store_pending_dialog(store: SessionStore, tab: str) -> str {
+    for dialog in store.dialogs { if dialog.tab == tab { return dialog.description.clone() } }
+    ""
+}
+
+pub fn store_clear_dialog(mut store: SessionStore, tab: str) {
+    let remaining: Vec<PendingDialog> = []
+    for dialog in store.dialogs { if dialog.tab != tab { remaining.push(dialog.clone()) } }
+    store.dialogs = remaining
+}
+
+test "action navigations retain full origins for session export" {
+    provide { std.sys.Host } {
+        let store = SessionStore.new("/tmp/bkit-origin-unused", "unused")
+        let _ = store_events(mut store, "{\"events\":[{\"type\":\"navigation.finished\",\"tabId\":\"t1\",\"data\":{\"url\":\"http://localhost:8181/private?value=hidden\"}}]}")
+        assert store.origins.len() == 1
+        assert store.origins[0] == "http://localhost:8181"
+    }
+}
+
+test "held dialogs name the kind and safely quoted page message" {
+    provide { std.sys.Host } {
+        let store = SessionStore.new("/tmp/bkit-dialog-unused", "unused")
+        let _ = store_events(mut store, "{\"events\":[{\"type\":\"dialog.opened\",\"tabId\":\"t1\",\"data\":{\"kind\":\"prompt\",\"message\":\"Name?\\nspoof\"}}]}")
+        assert store_pending_dialog(store, "t1").contains("pending prompt dialog")
+        assert store_pending_dialog(store, "t1").contains("Name?\\nspoof")
+        assert store_pending_dialog(store, "t2") == ""
+        store_clear_dialog(mut store, "t1")
+        assert store_pending_dialog(store, "t1") == ""
+    }
+}
+
+pub fn store_downloads(store: SessionStore) -> str {
+    let data = store.downloads.json()
+    if store.popup_downloads { return data }
+    let text = required_json_text(data.clone(), "text") ?? ""
+    text.push("popup downloads are not saved by this engine\n")
+    let out = "{\"popup_downloads\":false,\"text\":"
+    out.push(store_quote(text))
+    out.push(",")
+    let end = data.find(",\"text\":") ?? data.len() - 1
+    out.push(data[1..end])
+    out.push("}")
+    out
+}
+
+pub fn store_download_timeout(store: SessionStore) -> str {
+    let message = "No next download finished within the command budget"
+    if !store.popup_downloads { message.push("; popup downloads are not saved by this engine") }
+    message
+}
+
+test "popup download limitation is present even without any events" {
+    provide { std.sys.Host } {
+        let store = SessionStore.new("/tmp/bkit-popup-unused", "unused")
+        assert store_downloads(store).contains("\"popup_downloads\":false")
+        assert store_downloads(store).contains("popup downloads are not saved by this engine")
+        assert store_download_timeout(store).contains("popup downloads are not saved by this engine")
+        store.popup_downloads = true
+        assert !store_downloads(store).contains("popup_downloads")
+        assert !store_download_timeout(store).contains("popup downloads")
+    }
+}
+pub fn store_completed_after(store: SessionStore, number: u64) -> bool { store.downloads.completed_after(number) }
+/// Capture before waiting; this is a completion cursor, not a filename number.
+pub fn store_download_number(store: SessionStore) -> u64 { store.downloads.completed_count() }
+
+/// Only for a generated profile that the engine never loaded.
+/// Download ownership is retained so normal shutdown still cleans its staging directory.
+pub fn store_abandon_profile(mut store: SessionStore) needs { std.sys.Fs } {
+    try { std.sys.Fs.remove(store_profile_file(store))? } catch { std.sys.IoError { .. } => () }
+    store.profile = ""
+    store.prepared = false
+}
+
+/// Call after closing every registered engine tab, before stopping the engine child.
+pub fn store_shutdown(mut store: SessionStore, mut engine: core.Engine) -> str needs { std.sys.Poll, std.sys.Fs, std.sys.Process, std.sys.Clock } {
+    let remaining = ""
+    for profile in store.retired_profiles {
+        if !store_remove_profile(mut engine, profile.clone()) { remaining.push("retired profile "); remaining.push(profile.clone()); remaining.push("; ") }
+    }
+    if store.prepared && !store.persistent {
+        if store_remove_profile(mut engine, store.profile.clone()) {
+            try { std.sys.Fs.remove(store_profile_file(store))? } catch { std.sys.IoError { .. } => () }
+        }
+        else {
+            remaining.push("profile ")
+            remaining.push(store.profile.clone())
+            remaining.push(" (UUID retained for cleanup on next open); ")
+        }
+    }
+    if !store.keep_downloads {
+        try { std.sys.Fs.remove_tree(store.download_dir.clone())? } catch { std.sys.IoError { .. } => () }
+        if (try { std.sys.Fs.exists(store.download_dir.clone())? } catch { std.sys.IoError { .. } => true }) { remaining.push(store.download_dir.clone()); remaining.push("; ") }
+    }
+    try { std.sys.Fs.remove_tree(store.staging_dir.clone())? } catch { std.sys.IoError { .. } => () }
+    if (try { std.sys.Fs.exists(store.staging_dir.clone())? } catch { std.sys.IoError { .. } => true }) { remaining.push(store.staging_dir.clone()); remaining.push("; ") }
+    remaining
+}
