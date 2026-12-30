@@ -220,6 +220,7 @@ Raw results: [`benchmarks/results.json`](benchmarks/results.json) and
 - [Glossary](docs/glossary.md) (Indonesian)
 - [Contributing](CONTRIBUTING.md), [Code of Conduct](CODE_OF_CONDUCT.md), [Security](SECURITY.md), [Changelog](CHANGELOG.md)
 - [Agent skill](skills/bkit/SKILL.md)
+- [Annotated proof video driver for the annotated-e2e-acceptance skill](integrations/annotated-e2e-acceptance/README.md)
 
 ## Testing
 
