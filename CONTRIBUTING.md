@@ -33,6 +33,7 @@ Point the test suites at an engine in one of these ways:
 ## Build and test
 
 ```sh
+export BLOOD_TOOLCHAIN=0.0.19   # workspace.blood pins 0.0.19; newer Blood releases require this opt-in
 blood check
 blood test
 blood build bkit.main --release -o build/bkit

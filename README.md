@@ -88,10 +88,14 @@ For tests, point the suites at an engine with `BKIT_PINNED_ENGINE=/absolute/path
 ## Build and install
 
 ```sh
+export BLOOD_TOOLCHAIN=0.0.19   # workspace.blood pins 0.0.19; newer Blood releases require this opt-in
 blood check
 blood test
 blood build bkit.main --release -o build/bkit
 ```
+
+If Blood 0.0.19 is not installed yet, `BLOOD_TOOLCHAIN=0.0.19` makes Blood download the
+pinned toolchain automatically (or install 0.0.19 explicitly).
 
 The binary is written to `build/bkit` (about 2.3 MB in release mode). Optionally link it
 somewhere on your `PATH`:
