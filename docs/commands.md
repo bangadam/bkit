@@ -149,7 +149,7 @@ snapshots, console and requests for failed cases.
 | Command | Description |
 | ------- | ----------- |
 | `help [COMMAND]` | Print general help or one command's usage line. |
-| `version` / `--version` / `-V` | Print `bkit 0.1.0`. |
+| `version` / `--version` / `-V` | Print `bkit 0.1.1`. |
 
 ## Exit codes
 

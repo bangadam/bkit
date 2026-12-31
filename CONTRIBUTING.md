@@ -9,9 +9,9 @@ focused changes. This guide explains how to build, test and propose changes.
 - Keep changes scoped to one problem. Small, reviewable diffs are preferred.
 - Preserve the honest limits: bkit is WebKit-only, macOS 14+ arm64 only, and does not
   claim Playwright or Chromium compatibility.
-- Design decisions live in `docs/adr/`. Existing ADRs are preserved as written during
-  design (they are in Indonesian). New ADRs may be written in English, and
-  `docs/design-decisions.md` is the English overview and index.
+- Design decisions live in `docs/adr/`. Preserve the Indonesian ADR history and
+  append dated amendments in Indonesian. `docs/design-decisions.md` is the English
+  overview and index.
 - Never include secrets, credentials, cookies, session state files, or private page
   content in issues, pull requests, tests, or logs.
 
@@ -23,7 +23,9 @@ Requirements:
 - [Blood](https://github.com/anomalyco/blood) **0.0.19** on `PATH` (`blood --version`).
 - A Dormer engine executable (`dormer`) for integration suites. The pinned upstream
   engine is `danielwh2/dormer@24a24bd`. The CLI also works with a local fork that adds
-  extended capabilities (see [docs/engine.md](docs/engine.md)).
+  extended capabilities. The fork is not public. Full keyboard typing, `read REF`,
+  PDF, emulation, held dialogs, trace/video, mocks and state save/load need that
+  fork (see [docs/engine.md](docs/engine.md)).
 
 Point the test suites at an engine in one of these ways:
 
@@ -33,11 +35,18 @@ Point the test suites at an engine in one of these ways:
 ## Build and test
 
 ```sh
-export BLOOD_TOOLCHAIN=0.0.19   # workspace.blood pins 0.0.19; newer Blood releases require this opt-in
+curl -fsSL https://blood-lang.org/install.sh -o /tmp/blood-install.sh
+sh /tmp/blood-install.sh --version 0.0.19
+export PATH="$HOME/.blood/bin:$PATH"
+export BLOOD_TOOLCHAIN=0.0.19
+blood --version                 # must print blood 0.0.19
 blood check
 blood test
 blood build bkit.main --release -o build/bkit
 ```
+
+If Blood is already installed, `blood toolchain install 0.0.19` is an alternative
+to the installer. `BLOOD_TOOLCHAIN` selects an installed version; it does not download it.
 
 Unit and contract tests live in the Blood sources (`blood test`). The Python suites
 in `tests/` are executable acceptance and regression checks:
