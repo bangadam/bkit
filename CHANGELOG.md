@@ -12,6 +12,8 @@ once it reaches 1.0. While alpha, minor versions may change the command contract
 
 - Install exactly Blood 0.0.19 in CI and document explicit installation. Selecting
   `BLOOD_TOOLCHAIN` does not download a missing toolchain.
+- Fetch the locked `regex` package before checking. Without it, a machine with an
+  empty Blood cache failed at `blood check`.
 - Check the exact CLI version in CI; update checkout to v6 and upload-artifact to v7.
 - Document the private local fork requirement near the top of the README and
   distinguish pinned DOM typing from fork key events and direct `fill`.

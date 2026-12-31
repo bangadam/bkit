@@ -99,6 +99,7 @@ sh /tmp/blood-install.sh --version 0.0.19
 export PATH="$HOME/.blood/bin:$PATH"
 export BLOOD_TOOLCHAIN=0.0.19
 blood --version                 # must print blood 0.0.19
+blood pkg fetch                 # once per machine: fetch the locked regex package
 blood check
 blood test
 blood build bkit.main --release -o build/bkit
