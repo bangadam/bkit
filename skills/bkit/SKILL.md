@@ -19,7 +19,7 @@ bkit -s inspect read
 
 Session priority: `-s NAME`, `BKIT_SESSION`, project folder/hash. `open` prints new/joined status. `close` closes a tab; `kill` removes the session. Never kill another agent's session.
 
-Parallel agents sharing login must use **`--tab ID` on every command**. The active tab is shared; avoid `tab-select`. Separate login/lifecycle needs separate `-s NAME`.
+Parallel agents sharing login must use **`--tab ID` on every page command** (`tab*`, `list`, `kill` reject it). The active tab is shared; avoid `tab-select`. Separate login needs its own `-s NAME`.
 
 ## Act on observed targets
 
@@ -105,7 +105,7 @@ bkit -s inspect wait download --timeout 10000
 
 Default downloads disappear at session end; `--download-dir` retains them without overwrite. Popup IDs appear in `tabs`. PINNED warns `popup downloads are not saved by this engine`; JSON has `popup_downloads:false`. Hard timeout: `popup downloads may not be saved by this engine; run bkit downloads`. Fork popups inherit the directory.
 
-Fork commands: `open --hold-dialogs`, `dialog-accept [TEXT]`, `dialog-dismiss`, `request N`, `response-body N`, `screenshot REF|CSS`, `screenshot --full-page`, `set-color-scheme light|dark|auto`, `set-media screen|print`, `pdf FILE`, `drag A B`. Held dialogs block tab commands until answered. Full-page capture temporarily increases viewport height; drag uses DOM events.
+Fork commands: `open --hold-dialogs`, `dialog-accept [TEXT]`, `dialog-dismiss`, `request N`, `response-body N`, `screenshot REF|CSS`, `screenshot --full-page`, `set-color-scheme light|dark|system`, `set-media screen|print|default`, `pdf FILE`, `drag A B`. Held dialogs block tab commands until answered. Full-page capture temporarily increases viewport height; drag uses DOM events.
 
 `state-save FILE` writes cookies/localStorage per origin, 0600, without overwrite; load validates before changing state. `upload REF FILE...` authorizes named files; optional upload-root restricts paths. PINNED keeps legacy filename/root/origin-lock rules. `open --trust-localhost` permits invalid certificates only for the documented local hosts.
 
