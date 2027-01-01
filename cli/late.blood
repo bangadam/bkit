@@ -30,11 +30,11 @@ fn late_page_command(op: str) -> bool {
 }
 
 /// Consume before dispatch, so another action cannot overwrite the observation.
-fn late_compare(mut s: Session, req: core.Request, tab: str) -> str needs { std.sys.Poll, std.sys.Process, std.sys.Clock } {
+fn late_compare(mut s: Session, req: core.Request, tab: str, origin: str) -> str needs { std.sys.Poll, std.sys.Process, std.sys.Clock } {
     if req.op == "goto" || req.op == "reload" || req.op == "back" || req.op == "forward" || req.op == "go-back" || req.op == "go-forward" || req.op == "close" || req.op == "tab-close" {
         let _ = late_forget(mut s, tab); return ""
     }
-    if req.raw || !late_page_command(req.op.clone()) { return "" }
+    if req.raw || !late_page_command(origin) { return "" }
     let rows = late_forget(mut s, tab.clone())
     if rows.len() == 0 { return "" }
     let row = rows[0]

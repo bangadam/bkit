@@ -145,9 +145,13 @@ fn evidence_trace_step(mut s: Session, track: EvidenceTrack, capture: bool) -> (
 
 /// Optional instrumentation leaves the old request path untouched when nothing is active.
 fn handle_request(mut s: Session, line: str) -> Handled needs { std.sys.Poll, std.sys.Fs, std.sys.Process, std.sys.Clock } {
+    handle_request_origin(mut s, line, "")
+}
+
+fn handle_request_origin(mut s: Session, line: str, origin: str) -> Handled needs { std.sys.Poll, std.sys.Fs, std.sys.Process, std.sys.Clock } {
     let decoded: Option<core.Request> = try { .Some(core.decode_request(std.bytes.of_str(line.clone()).view_of())?) } catch { std.json.Bad { .. } => .None }
-    let req = decoded ?? { return handle_request_inner(mut s, line) }
-    if req.v != core.WIRE_VERSION || req.session != s.name { return handle_request_inner(mut s, line) }
+    let req = decoded ?? { return handle_request_inner(mut s, line, origin) }
+    if req.v != core.WIRE_VERSION || req.session != s.name { return handle_request_inner(mut s, line, origin) }
     if req.secrets.len() > 0 {
         std.sync.Shared.with_mutex(s.secrets) { mut values => for value in req.secrets { if value.len() > 0 && !values.contains(value) { values.push(value.clone()) } } }
     }
@@ -169,7 +173,7 @@ fn handle_request(mut s: Session, line: str) -> Handled needs { std.sys.Poll, st
         if left < core.MIN_BUDGET_MS { blocked = true }
         adjusted.timeout_ms = left
     }
-    let result = if blocked { handled_err("timeout", "Evidence observation exhausted the command deadline before dispatch") } else { handle_request_inner(mut s, if enabled { core.encode_request(adjusted) } else { line }) }
+    let result = if blocked { handled_err("timeout", "Evidence observation exhausted the command deadline before dispatch") } else { handle_request_inner(mut s, if enabled { core.encode_request(adjusted) } else { line }, origin) }
     let reply = core.parse_reply(result.line.clone())
     let warning = if before.timeline.len() > 0 && reply.ok { recording_input_warning(mut s, req, tab.clone()) } else { "".clone() }
     let observed = evidence_track(s, tab)

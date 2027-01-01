@@ -12,7 +12,36 @@ for(const el of [f,s,c])el.addEventListener(el===f?'input':'change',()=>{if(!arm
 PAGES['late-navigation'] = '<input id=f aria-label=Field value="another-document">' + ''.join('<p>Full navigation destination paragraph %d.</p>' % i for i in range(12))
 
 
+def exercise_tab_selection(k, result):
+    """Tab management preserves a pending observation; real status consumes it."""
+    def go(*args):
+        r = k.go(list(args))
+        assert r['rc'] == 0, r
+        return r
+    cases = []
+    for name in ('same-tab', 'new-and-back', 'two-selects', 'real-status'):
+        go('--tab', 'default', 'goto', U+'/late-truth')
+        go('--tab', 'default', 'fill', '#f', 'hello')
+        intermediate = []
+        if name == 'new-and-back':
+            intermediate.append(go('tab-new', U+'/late-truth'))
+        if name != 'real-status':
+            intermediate.append(go('tab-select', 'default'))
+            if name == 'two-selects':
+                intermediate.append(go('tab-select', 'default'))
+        for output in intermediate:
+            assert 'late change:' not in output['stdout'], output
+        go('--tab', 'default', 'eval', "f.value='rewritten'")
+        output = go('--tab', 'default', 'status' if name == 'real-status' else 'snapshot')
+        once = go('--tab', 'default', 'snapshot')
+        passed = 'late change: "#f" value: "rewritten"' in output['stdout'] and 'late change:' not in once['stdout']
+        cases.append({'case': name, 'passed': passed, 'intermediate': intermediate, 'output': output, 'once': once})
+        result['tab_selection'] = cases
+    assert all(case['passed'] for case in cases), cases
+
+
 def exercise(k, result):
+    exercise_tab_selection(k, result)
     cases = []
     def go(*args):
         r = k.go(list(args))

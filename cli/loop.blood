@@ -3,6 +3,7 @@ namespace bkit
 struct QueuedCommand {
     fd: i32,
     request: core.Request,
+    origin: str,
     arrived: u64,
     tabs: Vec<str>,
     ticket: u64,
@@ -159,7 +160,7 @@ fn tab_worker(move s: Session, move input: std.sync.Shared<std.sync.Channel<Queu
             for tab in s.tabs { if tab != req.tab { previous.push(tab.clone()) } }
             s.tabs = previous
         }
-        let handled = handle_request(mut s, core.encode_request(req.clone()))
+        let handled = handle_request_origin(mut s, core.encode_request(req.clone()), command.origin.clone())
         let closed = req.op == "close" || req.op == "tab-close"
         let opened = req.op == "open"
         let reply = core.parse_reply(handled.line.clone())
@@ -323,6 +324,7 @@ fn serve_threaded(move s: Session, raw: i32, idle_ns: u64, mut poll: std.sys.Pol
                 std.sys.Net.close_quiet(std.os.from_raw(fd))
                 continue
             }
+            let origin = req.op.clone()
             let is_open = req.op == "open" || req.op == "tab-new"
             if is_open {
                 let reserved = reserved_tabs(lanes, s.tabs.clone())
@@ -379,7 +381,7 @@ fn serve_threaded(move s: Session, raw: i32, idle_ns: u64, mut poll: std.sys.Pol
             if req.op == "close" || req.op == "tab-close" { lane_set_phase(lanes, req.tab.clone(), .Closing) }
             let admitted_tabs = s.tabs.clone()
             if !admitted_tabs.contains(req.tab.clone()) { admitted_tabs.push(req.tab.clone()) }
-            let work = QueuedCommand { fd, request: req.clone(), arrived: std.sys.Clock.now(), tabs: admitted_tabs, ticket }
+            let work = QueuedCommand { fd, request: req.clone(), origin, arrived: std.sys.Clock.now(), tabs: admitted_tabs, ticket }
             lanes_send(lanes, index, work)
         }
         controller.cancel_clients()
