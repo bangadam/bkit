@@ -350,6 +350,8 @@ fn serve_threaded(move s: Session, raw: i32, idle_ns: u64, mut poll: std.sys.Pol
             } else {
                 req.tab = core.queue_target(req.tab.clone(), s.tab.clone())
                 if req.op == "tab-close" && req.arg.len() > 0 { req.tab = req.arg.clone(); req.arg = "" }
+                // Retired lanes use an empty tab name; they are never an active target.
+                if req.tab.len() == 0 { reject_queued(fd, ""); continue }
                 let phase = lane_phase(lanes, req.tab.clone())
                 if phase is .Closing { reject_queued(fd, req.tab.clone()); continue }
                 if !s.tabs.contains(req.tab.clone()) && !(phase is .Opening) { reject_queued(fd, req.tab.clone()); continue }

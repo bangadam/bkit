@@ -542,18 +542,19 @@ def scenario_engine():
         expect_exit(res, 0, "fake open exits 0")
         check("fake open creates default tab", "session: default (new, 1 tabs)" in res.stdout and last_tool(root, "preview_open").get("arguments", {}).get("tabId") == "default", res.stdout)
         tms = [e for e in envelopes(root) if e["name"] == "preview_open"][-1]["arguments"].get("timeoutMs")
-        check("default timeoutMs is ~15000", isinstance(tms, int) and 14000 <= tms <= 15000, str(tms))
+        check("navigation reserves 400 ms delivery plus 750 ms engine/report time", isinstance(tms, int) and 13600 <= tms <= 13850, str(tms))
+        check("legacy schema never receives allowLoading", "allowLoading" not in last_tool(root, "preview_open").get("arguments", {}))
 
         res = run(root, "open", "about:blank", "--timeout", "5000")
         expect_exit(res, 0, "open --timeout 5000 exits 0")
         check("second open adds t1", "session: default (joined, 2 tabs)" in res.stdout and last_tool(root, "preview_open").get("arguments", {}).get("tabId") == "t1", res.stdout)
         tms = [e for e in envelopes(root) if e["name"] == "preview_open"][-1]["arguments"].get("timeoutMs")
-        check("--timeout 5000 sends remaining <= 5000 to engine", isinstance(tms, int) and 4800 <= tms <= 5000, str(tms))
+        check("--timeout 5000 reserves delivery, reporting, and the body probe", isinstance(tms, int) and 3600 <= tms <= 3850 and tms + 250 + 400 < 5000, str(tms))
 
         res = run(root, "open", "about:blank", "--timeout", "90000")
         check("third open adds t2", res.returncode == 0 and "session: default (joined, 3 tabs)" in res.stdout and last_tool(root, "preview_open").get("arguments", {}).get("tabId") == "t2", res.stdout + res.stderr)
         tms = [e for e in envelopes(root) if e["name"] == "preview_open"][-1]["arguments"].get("timeoutMs")
-        check("--timeout 90000 clamps timeoutMs to 60000", tms == 60000, str(tms))
+        check("--timeout 90000 caps navigation below 60000 with reserve", tms == 59250, str(tms))
 
         res = run(root, "open", "about:blank", "--timeout", "0")
         check("fourth open adds t3", res.returncode == 0 and "session: default (joined, 4 tabs)" in res.stdout and last_tool(root, "preview_open").get("arguments", {}).get("tabId") == "t3", res.stdout + res.stderr)

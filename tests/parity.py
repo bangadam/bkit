@@ -447,6 +447,15 @@ ENGINE_EXTENSION = {4, 5, 6, 8, 9, 10, 11, 15, 16, 18, 19, 30, 31, 32, 33, 35, 3
 def run_case(tool, binary, ix, output, https):
     c = C[ix]
     load_start = load_full()
+    if tool == 'bkit' and ix in GATE_MAPPING:
+        replacement = GATE_MAPPING[ix]
+        result = dict(tool=tool, scenario=c['name'], engine=MODE,
+                      tier='P2' if ix in P2 else 'P1' if ix in P1 else 'P0',
+                      status='SUPERSEDED', observed=False, replacement_row=replacement,
+                      note=f'ADR command form replaces this row with row {replacement}; replacement remains in the gate',
+                      commands=[], load_start=load_start, load_end=load_full())
+        (output / f'{tool}-{ix:02}.json').write_text(json.dumps(result, indent=2))
+        return result
     if tool == "bkit" and ix in ENGINE_EXTENSION and not PATCHED:
         result = {
             "tool": tool, "scenario": c["name"], "engine": MODE,
@@ -566,9 +575,11 @@ def run_case(tool, binary, ix, output, https):
                 )
         elif ix in (18, 19):
             sizes = [png_size(p) for p in d.glob("*.png")]
-            observed = (
-                (80, 40) in sizes if ix == 18 else any(h > 2500 for _, h in sizes)
-            )
+            ratio = k.value('window.devicePixelRatio') if ix == 18 else 1
+            expected = (round(80 * ratio), round(40 * ratio))
+            observed = expected in sizes if ix == 18 else any(h > 2500 for _, h in sizes)
+            if not observed:
+                note = f'PNG sizes {sizes}; expected {expected} at devicePixelRatio={ratio}'
         elif ix == 36 and tool == 'bkit':
             from evidence import decode
             decoded = decode(d / 'v.mp4')
@@ -751,7 +762,7 @@ def main():
     finally:
         server.shutdown()
         shutil.rmtree(certdir)
-    return 0 if all(r["status"] == "PASS" for r in results) else 1
+    return 0 if all(r["status"] in ('PASS', 'SUPERSEDED') for r in results) else 1
 
 
 if __name__ == "__main__":

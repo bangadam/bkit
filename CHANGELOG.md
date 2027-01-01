@@ -6,6 +6,31 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html)
 once it reaches 1.0. While alpha, minor versions may change the command contract.
 
+## [Unreleased]
+
+### Added
+
+- **Pages that never finish loading stay usable.** `open`, `tab-new`, `goto`, `reload`,
+  `back` and `forward` succeed with `still loading` when one resource hangs, instead of
+  failing and losing the tab. Needs the engine fork; the public engine still fails, with
+  a clearer message.
+- **`late change:` line.** When a page rewrites a field after the action was reported,
+  the next page command says so once. Nothing is stored in the page.
+
+### Changed
+
+- `fill`, `select`, `resize` and a `check` that is already satisfied no longer wait
+  500 ms when bkit has verified the result itself.
+- Input on a page WebKit has not drawn yet is refused with an explanation instead of a
+  timeout.
+
+### Fixed
+
+- `fill`, `select`, `check` and `uncheck` report the value after the page has reacted,
+  and say so when it differs from the requested one.
+- An action after an `open` that left no tab answers `no_tab` at once instead of
+  waiting for its whole deadline.
+
 ## [0.1.1] - 2026-12-31
 
 ### Fixed

@@ -31,6 +31,7 @@ Terverifikasi pada fork `1e597de` (branch lokal `bkit`, di atas `24a24bd`):
 |---|---|---|
 | `1e597de` | `24a24bd` | keyboard, dialog, iframe lintas origin, detail request, screenshot elemen dan halaman penuh, tampilan, PDF, drag & drop, `locator` di `preview_evaluate`, penjaga identitas |
 | `ebede87f662e8ffc4e56dfa26c8564d4a780bc30` | `24a24bd` | memuat `1e597de`, `de8a046`, `577083c`, pembersihan frame basi, mark dengan koordinat frame, dan skrip frame yang tetap terpasang setelah perubahan route |
+| `d4def1d02cdf29a423ef5e232cc437717e8f154e` | `24a24bd` | memuat `ebede87`, `ae11e9a` (argumen `allowLoading`), dan jawaban sukses untuk `back`/`forward` ke halaman yang pemuatannya pernah terputus |
 
 ## Konsekuensi
 
@@ -60,3 +61,7 @@ sedangkan FORK-parity exit 0. Verifikator independen mencatat PASS untuk kandida
 itu. Laporan tersebut bukan bukti bahwa SHA pin baru diuji ulang di sini, dan bukan
 klaim seluruh suite Dormer lulus. Transisi `truncated:true` saat navigasi belum
 punya test black-box deterministik.
+
+## Amendemen 2027-01-01 — pin dengan `allowLoading`
+
+Pin aktif adalah `d4def1d02cdf29a423ef5e232cc437717e8f154e`. Tanpa `allowLoading`, perilakunya sama dengan `ebede87`. Perbandingan script Dormer terhadap `ebede87` tidak menemukan kasus yang lulus di sana lalu gagal di sini; enam suite gagal di keduanya dengan assertion yang sama, jadi pemeriksaan sesudah assertion itu belum terbukti.

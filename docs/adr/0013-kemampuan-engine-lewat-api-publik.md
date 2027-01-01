@@ -75,3 +75,13 @@ Verifikator membuktikan: `type '#i' abcdef` mengisi kolom pertama dengan `a` dan
 - **`type TEKS` tanpa sasaran mengikuti fokus.** Itu cara mengisi kode OTP yang berpindah kolom sendiri. Pesan `focus_moved` menyarankannya.
 - Bila elemen sasaran diganti saat mengetik, berlaku hal yang sama.
 - **`Command+a`, `Command+z`, dan `Shift+Command+z` menjalankan aksi editnya**, kecuali halaman mencegahnya. **`Command+c`, `x`, dan `v` ditolak** dengan pesan jelas: ketiganya memakai clipboard milik orang yang sedang memakai Mac.
+
+## Amendemen 2027-01-01 — navigasi committed yang masih loading
+
+Pemulihan timeout hanya di CLI tidak cukup: engine lama menghentikan loading dan dapat menutup tab baru. Engine perlu opt-in `allowLoading` pada `preview_open`, `preview_navigate`, `preview_reload`, `preview_back`, dan `preview_forward`. Saat deadline navigasi habis, engine memeriksa navigasi committed yang sama dan body berisi melalui API publik WebKit, dengan probe tambahan paling lama 250 ms; hasil positif berupa status biasa `loading:true` tanpa menghentikan resource. Pembatalan tetap error dan tidak boleh berubah menjadi sukses.
+
+CLI mendeteksi properti dari skema tool, tidak dari versi, dan hanya menampilkan status engine. Deadline navigasi berakhir sebelum client (cadangan 750 ms termasuk probe); `wait` dan aksi tidak diubah. Default 15 detik dan opsi `--timeout` yang ada dipertahankan. PINNED/FORK tanpa properti tetap memakai kegagalan ketat dengan langkah berikutnya yang jelas. Pengujian kandidat membuktikan matriks enam command × empat resource dan penyelesaian resource setelah dilepas, tetapi input native pada script/stylesheet yang menahan parser masih gagal menunggu committed frame. Karena itu kemampuan mempertahankan dokumen tidak membuktikan kesiapan semua jalur input; penerimaan penuh masih terhalang temuan tersebut.
+
+### Amendemen 2027-01-01 — keadaan akhir halaman yang masih loading
+
+Catatan "belum memenuhi penerimaan" di atas sudah diselesaikan pada fork `d4def1d`. Klik dan isian bekerja di halaman yang sudah digambar walau masih loading. Di halaman yang belum digambar WebKit, aksi ditolak dengan penjelasan, karena belum ada yang terlihat. `back`/`forward` ke halaman yang pemuatannya terputus berhasil dengan `loading:false`. Engine publik `24a24bd` tetap gagal pada deadline.

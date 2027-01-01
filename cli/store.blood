@@ -22,6 +22,7 @@ pub struct SessionStore {
     retired_profiles: Vec<str>,
     dialogs: Vec<PendingDialog>,
     privacy_documents: Vec<(str, str)>,
+    late_targets: Vec<LateTarget>,
     lines: Vec<str>,
 }
 
@@ -37,7 +38,7 @@ pub fn SessionStore.new(root: str, name: str) -> SessionStore needs { std.sys.Fs
     staging.push("/download-staging")
     let downloads = dir.clone()
     downloads.push("/downloads")
-    SessionStore { dir, profile: "", previous_profile: if core.valid_profile_uuid(old) { old } else { "" }, persistent: false, prepared: false, download_dir: downloads, staging_dir: staging, keep_downloads: false, downloads: core.Downloads.new(), error: "", event_error: "", popup_downloads: false, origins: [], login_supported: false, upload_root: "", retired_profiles: [], dialogs: [], privacy_documents: [], lines: [] }
+    SessionStore { dir, profile: "", previous_profile: if core.valid_profile_uuid(old) { old } else { "" }, persistent: false, prepared: false, download_dir: downloads, staging_dir: staging, keep_downloads: false, downloads: core.Downloads.new(), error: "", event_error: "", popup_downloads: false, origins: [], login_supported: false, upload_root: "", retired_profiles: [], dialogs: [], privacy_documents: [], late_targets: [], lines: [] }
 }
 
 fn store_quote(value: str) -> str {

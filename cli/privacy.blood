@@ -84,8 +84,17 @@ fn handle_request_inner(mut s: Session, line: str) -> Handled needs { std.sys.Po
         adjusted.timeout_ms = core.remaining_ms(req.timeout_ms, core.elapsed_ms(started, std.sys.Clock.now()))
         if adjusted.timeout_ms < core.MIN_BUDGET_MS { return handled_reply(failure_reply("timeout", "Input privacy check exhausted the deadline before dispatch", "none", "")) }
     }
+    let pending = std.sync.Shared.with_mutex(s.store) { mut store => store.late_targets.clone() }
+    let late = late_compare(mut s, adjusted, tab.clone())
     let result = handle_request_raw(mut s, if mark { core.encode_request(adjusted) } else { line })
     let reply = core.parse_reply(result.line.clone())
+    if !reply.ok && !req.raw && late_page_command(req.op.clone()) {
+        let _ = late_forget(mut s, tab.clone())
+        std.sync.Shared.with_mutex(s.store) { mut store => for row in pending { if row.tab == tab { store.late_targets.push(row.clone()) } } }
+    }
+    if late.len() > 0 && reply.ok {
+        reply.data = late_attach(reply.data.clone(), late); result.line = core.reply_line(reply)
+    }
     if mark && (reply.ok || reply.effect != "none") {
         if document.len() == 0 { document = privacy_document(mut s, tab.clone()) }
         privacy_mark_document(mut s, tab, document)

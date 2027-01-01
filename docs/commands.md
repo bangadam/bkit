@@ -61,6 +61,33 @@ login profile; `tab-new --isolated` and `kit://app/` use separate storage.
 | `reload` | — | Reload the active tab. |
 | `resize` | `WIDTH HEIGHT` | Resize the viewport in CSS pixels. |
 
+When the engine advertises `allowLoading` in its tool schema, `open`, `tab-new`,
+`goto`, `reload`, `back`, and `forward` can exit 0 with a committed body while a
+resource is still pending. Text prints `still loading`; `--json` has the boolean
+`loading:true`, also observable with `status`. The tab and resource load remain
+alive. After resource completion, status reports `loading:false`. Healthy pages
+add no line or fixed delay. A main document without body content still fails.
+
+The default remains 15 seconds. Navigation, metadata, and page reporting share
+one remaining deadline, reserving 400 ms for reply delivery and another 750 ms
+before the engine's navigation timer for its body probe and post-navigation work.
+Back or forward to an interrupted page exits successfully with a readable restored body and the engine's actual `loading` status, which may be `false` because WebKit restores the page without fetching the missing resource again.
+
+A loading status does not wait for a title. If reporting cannot finish, the
+navigation result survives with `changes: unknown`; inspect the page separately. Use the existing
+`--timeout 2500` for an earlier result; it also reduces the time allowed for slow
+resources. No separate short-wait flag is needed. `--timeout 0` retains the engine's
+60-second contract cap. The public pinned engine lacks this capability and still fails;
+the error advises waiting for the resource or using an engine with `allowLoading`,
+and inspecting existing tabs before repeating navigation.
+
+A retained body does not guarantee input readiness. Before click/fill/hover/type,
+a loading page must produce an animation frame within a bounded observation.
+Otherwise the command refuses input with `operation_failed`, explains that the
+page is still loading and has not been drawn, and advises waiting or using
+eval/read. Painted pages remain usable while resources load. After a failed open
+leaves no tab, input returns `no_tab` immediately.
+
 ## Inspection
 
 | Command | Arguments / flags | Description |
@@ -141,6 +168,10 @@ expect text "Sign in"
 ```
 
 `run` and `test` use `--no-report` automatically except on the last or failing line.
+
+Reports wait for 150 ms without a scene change, with a 500 ms first-change window and a 2 s cap. Verified `fill`, `select`, `check`, `uncheck`, and viewport resize effects start the quiet window immediately. A `check` or `uncheck` that sends no action skips settling. Masked fields, `--env`, unreadable values, failed verification, and `fill --submit` retain the 500 ms first-change window. Other actions and navigation keep their existing windows. The no-change line names the window used. Target state is read again after settling; a mismatch with the requested value or checked state is stated explicitly.
+
+For ordinary readable fill/select/check/uncheck targets, the daemon remembers one verified target per tab in memory, with no added page globals. CSS targets retain the selector and the engine's `documentId` from the action report's scene; snapshot refs retain native scene identity. Before the next action, snapshot, find, read, wait, or status on that tab, it compares the unique current selector match in the same document, including a replacement element. A changed value prints `late change: "#field" value: "rewritten"` (or `checked: false`) and adds a `late_change` field to JSON data. Quotes, newlines and controls are escaped on one line and decode to the exact value. The observation is forgotten after a successful comparison; an unavailable document ID or a failed command, including a failed `run` line, preserves it for the next command. Navigation, a missing/ambiguous match, a masked field, or a closed tab discards it silently. Masked, environment-fed, withheld, and unreadable values are excluded. `--raw` and eval output stay unchanged and do not consume the observation. `--no-report snapshot` still prints this one-time observation (and JSON still includes `late_change`), while suppressing the regular report block. This comparison reports a change already present when the next command begins; it does not wait for future changes.
 Reports contain a terminal summary, `results.json`, JUnit XML, and screenshots,
 snapshots, console and requests for failed cases.
 

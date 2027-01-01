@@ -86,6 +86,9 @@ fn command_text(a: Args, r: core.Reply, session: str) -> str {
         out.push("\n"); return out
     }
     let out = ""
+    let late = dstr(r.data.clone(), "late_change")
+    if late.len() > 0 { out.push(late); out.push("\n") }
+    if draw(r.data.clone(), "loading") == "true" && (a.op == "open" || a.op == "tab-new" || a.op == "goto" || a.op == "reload" || a.op == "back" || a.op == "forward" || a.op == "go-back" || a.op == "go-forward" || a.op == "status") { out.push("still loading\n") }
     let warning = core.privacy_warning(r.data.clone())
     if warning.len() > 0 { out.push(warning); out.push("\n") }
     if r.report.len() > 0 && !a.no_report {

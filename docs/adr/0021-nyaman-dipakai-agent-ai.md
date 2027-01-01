@@ -131,3 +131,33 @@ Poin 17 sudah berjalan hari ini; tinggal ditulis di skill.
 - **Aksi isian selalu mencetak keadaan targetnya.** Mengetik ke kolom yang sudah berisi hanya menghasilkan `no change within 500 ms`, karena `snapshot` tidak memuat nilai. Agent bisa mengira gagal lalu mengetik dua kali. `fill`, `type`, `select`, `check`, dan `uncheck` kini selalu mencetak baris elemennya, dan nilainya bila bisa dibaca; nilai password dan `--env` tidak pernah dicetak.
 - **`changes: unknown` tetap menyebut URL** bila URL-nya bisa dibaca.
 - **`--help` di samping argumen lain adalah `usage`, exit 2.** `fill '#i' '--help'` sebelumnya mencetak bantuan dan exit 0, seolah berhasil. `bkit click --help` tetap mencetak bantuan.
+
+## Amendemen 2026-12-31 — efek yang sudah diverifikasi (poin A.1–2)
+
+- `check`/`uncheck` yang tidak mengirim aksi karena keadaan sudah benar tidak menunggu settle.
+- Efek `fill`, `select`, `check`, `uncheck` pada target dan ukuran viewport `resize` yang sudah diverifikasi dihitung sebagai perubahan pertama. Jendela tenang 150 ms langsung dimulai; perubahan halaman berikutnya memperpanjangnya, tetap dibatasi 2 s.
+- Nilai tersamar, `--env`, nilai yang tidak terbaca, kegagalan engine, dan `fill --submit` tetap memakai jendela perubahan pertama 500 ms. Nilai rahasia tidak dibaca untuk verifikasi.
+- Aksi lain dan navigasi tidak berubah. Baris `no change within N ms` menyebut jendela yang dipakai (0, 150, atau 500 ms). Perubahan terlambat tetap muncul pada command berikutnya.
+- `tests/settle_speed.py` memeriksa reaksi 0/100/300 ms, keadaan target, check tanpa aksi, resize, field tersamar, dan submit, serta menyimpan median 15 pengukuran bersama beban mesin.
+
+
+## Amendemen 2027-01-01 — keadaan akhir dan perubahan nilai terlambat
+
+- Amendemen 2026-12-31 masih membaca target sebelum settle lalu mencetak hasil lama. Sekarang fill/select/check/uncheck membaca ulang sesudah settle; bila hasil berbeda dari permintaan, laporan menyebut perbedaannya secara jelas. Penolakan checkbox yang langsung berbalik juga memuat keadaan target.
+- Snapshot semantik tidak memuat nilai kolom yang sudah terisi. Karena itu, daemon menyimpan satu pengamatan target biasa per tab hanya di memori. Target CSS memakai WeakRef identitas elemen tanpa nilai di halaman; ref dan checkbox memakai identitas node native yang diverifikasi ulang pada scene. Sebelum aksi, snapshot, find, read, wait, atau status berikutnya pada tab yang sama, daemon membandingkan sekali lalu melupakan pengamatan. Perubahan dicetak sebagai `late change:` dan field JSON `late_change`.
+- WeakRef terikat pada dokumen dan elemen yang sama: navigasi, penggantian/penghapusan elemen, atau penutupan tab membuang pengamatan tanpa laporan palsu. Nilai tersamar, --env, ditahan, dan tidak terbaca tidak disimpan. Raw dan eval tidak berubah dan tidak menghabiskan pengamatan.
+- Pembandingan tidak menunggu mutasi mendatang. Ini mempertahankan jendela 150 ms untuk aksi biasa, bukan mengembalikan tunggu 500 ms. Tambahan satu preview_evaluate pada command berikutnya diukur berpasangan 15 kali: median tambahan 3,40 ms pada PINNED dan 1,43 ms pada FORK, pada mesin bersama; hasil ini bukan jaminan perangkat lain.
+- `tests/settle_speed.py` memakai `late_truth.py`: fill/select/check pada 0/50/140/160/400/900 ms, dilanjutkan snapshot/click/find, ditambah pengujian sekali lapor, JSON, raw/eval, navigasi dan penggantian elemen. Bukti Builder terpisah dari verifikasi independen.
+
+
+### Amendemen 2027-01-01 — pengamatan akhir tanpa jejak halaman
+
+- Desain akhir menggantikan WeakRef dan global `__bkit_late_*`: tidak ada state tambahan di halaman. Untuk CSS, daemon menyimpan selector serta identitas dokumen (`performance.timeOrigin` dan `location.origin`) yang dibaca dalam evaluasi yang sama dengan nilainya. Ref snapshot tetap memakai identitas node native.
+- Perbandingan berikutnya membaca tepat satu kecocokan selector pada dokumen yang sama. Elemen pengganti dengan selector yang sama boleh menghasilkan laporan karena kalimat itu menyatakan nilai selector saat ini. Dokumen berbeda, nol/lebih dari satu kecocokan, atau kolom tersamar membuang pengamatan secara diam-diam.
+- Kegagalan perintah halaman, termasuk baris `run` yang gagal, mempertahankan pengamatan. Hanya perintah halaman yang berhasil menghabiskannya; laporan tidak dicetak dua kali. Raw dan eval tidak menghabiskannya.
+- Nilai pada teks dan JSON memakai escape JSON agar newline, kutip, dan karakter kontrol tetap satu baris serta dapat didekode persis. `--no-report snapshot` tetap menyampaikan `late change:` sekali karena itu pengamatan tertunda, bukan blok laporan aksi; JSON tetap memuat `late_change`.
+- Regresi berada di `tests/late_truth.py` dan dijalankan oleh `settle_speed.py`: penggantian CSS, WeakRef dihapus/ditimpa, tidak ada global baru, selector ambigu/hilang/tersamar, nilai terstruktur, kegagalan, dan pilihan no-report.
+
+### Amendemen 2027-01-01 — koreksi identitas dokumen
+
+- Identitas CSS memakai `documentId` milik engine dari `scene_query`, menggunakan kembali scene laporan aksi bila tersedia; pembandingan berikutnya memeriksa ID sebelum membaca selector. `performance.timeOrigin` tidak dipakai karena WebKit dapat mengubahnya selama umur dokumen yang sama; `location.origin` juga bukan identitas dokumen. Jika halaman sibuk sehingga ID belum terbaca, pengamatan disimpan untuk perintah berikutnya.
