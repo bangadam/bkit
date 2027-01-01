@@ -13,12 +13,12 @@ positional (`bkit fill '#i' -- '--help'`).
 
 | Option | Meaning |
 | ------ | ------- |
-| `-s NAME`, `-s=NAME`, `--session NAME`, `--session=NAME` | Session name. Priority: flag, `BKIT_SESSION`, project-folder-hash. Names: `[A-Za-z0-9._-]`, 1-64 bytes, not `.` or `..`. |
-| `--tab NAME`, `--tab=NAME` | Target one tab for this command without changing the active tab. |
-| `--json` | Print the full reply as JSON, including failures: `ok`, `code`, `message`, `effect`, `next`, `data`. |
+| `-s NAME`, `-s=NAME`, `--session NAME`, `--session=NAME` | Session name. Priority: flag, `BKIT_SESSION`, project-folder-hash. Names: `[A-Za-z0-9._-]`, 1-64 bytes, not `.` or `..`. Not accepted by `help`, `version`. |
+| `--tab NAME`, `--tab=NAME` | Target one tab for this command without changing the active tab. Not accepted by `help`, `version`, `list`, `kill`, `tabs`, `tab-select`, `tab-new`, `tab-close`. |
+| `--json` | Print the full reply as JSON, including failures: `ok`, `code`, `message`, `effect`, `next`, `data`. Not accepted by `help`, `version`. |
 | `--raw` | Print raw engine payload without truncation for `snapshot`, `find`, `eval`, `console`, `requests`, `read`, `request`, `response-body`. |
 | `--timeout MS` | Per-command deadline in milliseconds (default 15000; 0 = unlimited). Not accepted by `kill`, `list`, `help`, `version`. |
-| `--no-report` | Skip the page-change report after an action or navigation. |
+| `--no-report` | Skip the page-change report after an action or navigation. Not accepted by `kill`, `list`, `help`, `version`. |
 | `--no-wait` | Limit actions to a single attempt (actions only). |
 | `--width W`, `--height H` | Initial viewport for `open`. |
 | `--filename PATH` | Output file for `screenshot` or `find`. |
@@ -80,7 +80,7 @@ login profile; `tab-new --isolated` and `kit://app/` use separate storage.
 
 ## Actions
 
-`REF` is an `eN` ref from the latest snapshot or a CSS selector.
+`REF` is an `eN` ref from an earlier snapshot, or a CSS selector. An unchanged element keeps its ref across snapshots; navigation, removal or a changed role or name makes it stale.
 
 | Command | Arguments / flags | Description |
 | ------- | ----------------- | ----------- |
@@ -149,7 +149,7 @@ snapshots, console and requests for failed cases.
 | Command | Description |
 | ------- | ----------- |
 | `help [COMMAND]` | Print general help or one command's usage line. |
-| `version` / `--version` / `-V` | Print `bkit 0.1.0`. |
+| `version` / `--version` / `-V` | Print `bkit 0.1.1`. |
 
 ## Exit codes
 

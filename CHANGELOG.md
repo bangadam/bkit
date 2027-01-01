@@ -6,6 +6,22 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html)
 once it reaches 1.0. While alpha, minor versions may change the command contract.
 
+## [0.1.1] - 2026-12-31
+
+### Fixed
+
+- Install exactly Blood 0.0.19 in CI and document explicit installation. Selecting
+  `BLOOD_TOOLCHAIN` does not download a missing toolchain.
+- Fetch the locked `regex` package before checking. Without it, a machine with an
+  empty Blood cache failed at `blood check`.
+- Check the exact CLI version in CI; update checkout to v6 and upload-artifact to v7.
+- Document the private local fork requirement near the top of the README and
+  distinguish pinned DOM typing from fork key events and direct `fill`.
+- Correct ADR implementation statuses while keeping the real-agent trial and
+  adoption gate open. Record fork pin `ebede87f662e8ffc4e56dfa26c8564d4a780bc30`
+  and its private backup without publishing a backup URL.
+- Correct the stable-ref description: unchanged elements retain refs across snapshots.
+
 ## [0.1.0] - 2026-12-30
 
 Initial public alpha release of the bkit CLI, packaged as an open-source repository.
@@ -58,4 +74,5 @@ Initial public alpha release of the bkit CLI, packaged as an open-source reposit
 - Several extended capabilities (full keyboard, PDF, emulation, dialogs, trace,
   video, mocks, state save/load) require the local Dormer fork.
 
-[0.1.0]: https://github.com/bangadam/bkit/releases/tag/v0.1.0
+[0.1.1]: https://github.com/bangadam/bkit/releases/tag/v0.1.1
+[0.1.0]: https://github.com/bangadam/bkit/tree/c1533754875eb9c3f35bb10d5f17420d36dd930e

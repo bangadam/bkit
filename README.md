@@ -14,10 +14,16 @@ Dormer WebKit engine.** It gives agents and developers a small terminal command 
 with stable element refs, explicit sessions, change reports, evidence capture and a
 built-in script runner.
 
-> **Status: alpha (v0.1.0).** bkit is pre-1.0 software built on Blood 0.0.19 (itself
+> **Status: alpha (v0.1.1).** bkit is pre-1.0 software built on Blood 0.0.19 (itself
 > pre-alpha). The command contract, output formats and engine integration may change.
 > bkit is **not** a drop-in Playwright replacement: it is WebKit-only on macOS, and
 > `playwright-cli` remains the tool for final Chromium evidence (ADR-0010).
+
+> **Engine availability:** full keyboard typing, `read REF`, PDF, emulation, held
+> dialogs, trace/video, mocks and state save/load require the local Dormer fork.
+> The fork is not public. The pinned public engine supports the baseline commands;
+> see the [capability matrix](docs/engine.md#pinned-engine-vs-local-fork) before
+> choosing a workflow.
 
 ## Features
 
@@ -26,9 +32,9 @@ built-in script runner.
   `snapshot`/`eval` take ~10 ms of CLI wall time versus hundreds of milliseconds for
   Node-based CLIs.
 - **Stable refs with staleness checks.** `bkit snapshot` prints page text and
-  interactive elements as `e1 button "Save"`, `e2 textbox "Name"`. Refs from an old
-  snapshot or a changed element are rejected (`stale_ref`, exit 6) before any action is
-  sent.
+  interactive elements as `e1 button "Save"`, `e2 textbox "Name"`. Unchanged elements
+  keep their refs across snapshots. Navigation, removed elements, or changed
+  role/name invalidate refs (`stale_ref`, exit 6) before an action is sent.
 - **Action change reports.** After an action, bkit prints the URL, changed rows
   (`+`, `~`, `-`) and console errors, so an agent can see the effect without another
   snapshot.
@@ -88,14 +94,20 @@ For tests, point the suites at an engine with `BKIT_PINNED_ENGINE=/absolute/path
 ## Build and install
 
 ```sh
-export BLOOD_TOOLCHAIN=0.0.19   # workspace.blood pins 0.0.19; newer Blood releases require this opt-in
+curl -fsSL https://blood-lang.org/install.sh -o /tmp/blood-install.sh
+sh /tmp/blood-install.sh --version 0.0.19
+export PATH="$HOME/.blood/bin:$PATH"
+export BLOOD_TOOLCHAIN=0.0.19
+blood --version                 # must print blood 0.0.19
+blood pkg fetch                 # once per machine: fetch the locked regex package
 blood check
 blood test
 blood build bkit.main --release -o build/bkit
 ```
 
-If Blood 0.0.19 is not installed yet, `BLOOD_TOOLCHAIN=0.0.19` makes Blood download the
-pinned toolchain automatically (or install 0.0.19 explicitly).
+The installer accepts `--version 0.0.19` to install that exact toolchain.
+If you already have Blood, you can instead run `blood toolchain install 0.0.19`.
+`BLOOD_TOOLCHAIN=0.0.19` selects an installed toolchain; it does not install it.
 
 The binary is written to `build/bkit` (about 2.3 MB in release mode). Optionally link it
 somewhere on your `PATH`:
@@ -255,7 +267,10 @@ python3 tests/skill.py --binary "$PWD/build/bkit" --file skills/bkit/SKILL.md --
 - **No Playwright compatibility claim and no `run-code`.** bkit exposes a small,
   explicit command surface; `playwright-cli` remains the tool for final Chromium
   evidence.
-- **Engine-dependent features.** `type`/`fill` use DOM events (`isTrusted === false`);
+- **Engine-dependent features.** On the pinned engine, `type` uses DOM insertion
+  and reports `typed without key events`; `fill` uses that path with clearing. On
+  the fork, `type` sends real key events (non-keyboard text uses insertion), while
+  `fill` sets the value directly;
   `data:` URLs are rejected (use loopback HTTP fixtures); `console.error` from `eval`
   loses its text; `read REF`, full keyboard, PDF, emulation, held dialogs, trace,
   video, mocks and state save/load require the local Dormer fork and fail with

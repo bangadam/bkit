@@ -15,18 +15,22 @@ jobs:
     runs-on: macos-15
     timeout-minutes: 30
     env:
-      # workspace.blood pins Blood 0.0.19; newer Blood releases require this opt-in.
+      # Select the explicitly installed toolchain required by workspace.blood.
       BLOOD_TOOLCHAIN: "0.0.19"
     steps:
       - name: Checkout
-        uses: actions/checkout@v4
+        uses: actions/checkout@v6
 
       - name: Install Blood 0.0.19
         run: |
-          curl -fsSL https://blood-lang.org/install.sh | sh
+          curl -fsSL https://blood-lang.org/install.sh -o /tmp/blood-install.sh
+          sh /tmp/blood-install.sh --version 0.0.19
           export PATH="$HOME/.blood/bin:$PATH"
           echo "$HOME/.blood/bin" >> "$GITHUB_PATH"
           blood --version
+
+      - name: Fetch locked dependencies
+        run: blood pkg fetch
 
       - name: Check
         run: blood check
@@ -38,7 +42,7 @@ jobs:
         run: blood build bkit.main --release -o build/bkit
 
       - name: Verify binary
-        run: ./build/bkit --version
+        run: test "$(./build/bkit --version)" = "bkit 0.1.1"
 
       - name: Check SKILL.md examples against the CLI parser
         run: |
@@ -48,7 +52,7 @@ jobs:
             --output /tmp/skill.json
 
       - name: Upload binary
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@v7
         with:
           name: bkit-macos-arm64
           path: build/bkit
