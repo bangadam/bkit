@@ -11,9 +11,10 @@ once it reaches 1.0. While alpha, minor versions may change the command contract
 ### Added
 
 - **Pages that never finish loading stay usable.** `open`, `tab-new`, `goto`, `reload`,
-  `back` and `forward` succeed with `still loading` when one resource hangs, instead of
-  failing and losing the tab. Needs the engine fork; the public engine still fails, with
-  a clearer message.
+  `back` and `forward` succeed with `still loading` when a resource hangs after the page
+  already has content, instead of failing and losing the tab. A script that hangs in the
+  page's head still fails, because the browser has no content yet. Needs the engine fork;
+  the public engine still fails, with a clearer message.
 - **`late change:` line.** When a page rewrites a field after the action was reported,
   the next page command says so once. Nothing is stored in the page.
 
