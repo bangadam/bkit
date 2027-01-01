@@ -1,0 +1,102 @@
+namespace bkit
+
+/// Ephemeral per-tab observation; CSS targets use selector and document identity.
+struct LateTarget { tab: str, locator: str, label: str, value: str, checkbox: bool, document: str }
+
+fn late_public_value(value: str, secrets: Vec<str>) -> bool {
+    let decoded: Option<str> = try { .Some(std.json.Cursor.new(std.bytes.of_str(value.clone()).view_of()).as_str()?.clone()) } catch { std.json.Bad { .. } => .None }
+    let text = decoded ?? value.clone()
+    for secret in secrets { if secret.len() > 0 && text.contains(secret) { return false } }
+    true
+}
+
+fn late_forget(mut s: Session, tab: str) -> Vec<LateTarget> {
+    std.sync.Shared.with_mutex(s.store) { mut store =>
+        let keep: Vec<LateTarget> = []; let taken: Vec<LateTarget> = []
+        for row in store.late_targets { if row.tab == tab { taken.push(row.clone()) } else { keep.push(row.clone()) } }
+        store.late_targets = keep
+        taken
+    }
+}
+
+fn late_remember(mut s: Session, tab: str, key: str, label: str, value: str, checkbox: bool, document: str) {
+    let _ = late_forget(mut s, tab.clone())
+    let locator = key.clone()
+    std.sync.Shared.with_mutex(s.store) { mut store => store.late_targets.push(LateTarget { tab: tab.clone(), locator, label: label.clone(), value: value.clone(), checkbox, document: document.clone() }) }
+}
+
+fn late_page_command(op: str) -> bool {
+    op == "snapshot" || op == "find" || op == "read" || op == "wait" || op == "status" || op == "click" || op == "dblclick" || op == "hover" || op == "fill" || op == "select" || op == "check" || op == "uncheck" || op == "type" || op == "press" || op == "scroll" || op == "resize" || op == "drag"
+}
+
+/// Consume before dispatch, so another action cannot overwrite the observation.
+fn late_compare(mut s: Session, req: core.Request, tab: str, origin: str) -> str needs { std.sys.Poll, std.sys.Process, std.sys.Clock } {
+    if req.op == "goto" || req.op == "reload" || req.op == "back" || req.op == "forward" || req.op == "go-back" || req.op == "go-forward" || req.op == "close" || req.op == "tab-close" {
+        let _ = late_forget(mut s, tab); return ""
+    }
+    if req.raw || !late_page_command(origin) { return "" }
+    let rows = late_forget(mut s, tab.clone())
+    if rows.len() == 0 { return "" }
+    let row = rows[0]
+    if row.locator.starts_with("scene-node=") {
+        let pairs: Vec<(str, str)> = [("tabId".clone(), q(tab.clone())), ("within".clone(), q(row.locator.clone())), ("maxNodes".clone(), "2".clone())]
+        let reply = call_tool(mut s, "late-change", "scene_query", pairs, false, 250)
+        if !reply.ok { return "" }
+        let current = core.page_rows(reply.data) ?? { return "" }
+        if current.len() != 1 { return "" }
+        let native = "scene-node="; native.push(current[0].element.native.clone())
+        if native != row.locator { return "" }
+        if row.checkbox {
+            let value = if current[0].mixed { "\"mixed\"" } else if current[0].checked { "true" } else { "false" }
+            return late_line(row, value)
+        }
+        let pairs: Vec<(str, str)> = [("tabId".clone(), q(tab)), ("locator".clone(), q(row.locator.clone())), ("expression".clone(), q("(() => {const el=this; if (!el || (el.tagName==='INPUT' && el.type===('pass'+'word'))) return {}; return {text:String(el.value)};})()"))]
+        let reply = call_tool(mut s, "late-change", "preview_evaluate", pairs, true, 250)
+        if !reply.ok { return "" }
+        let value = json_raw_field(json_raw_field(reply.data, "value"), "text")
+        let secrets = std.sync.Shared.with_mutex(s.secrets) { mut values => values.clone() }
+        if !late_public_value(value.clone(), secrets) { return "" }
+        return late_line(row, value)
+    }
+    let document = privacy_document(mut s, tab.clone())
+    if document.len() == 0 {
+        std.sync.Shared.with_mutex(s.store) { mut store => store.late_targets.push(row.clone()) }
+        return ""
+    }
+    if document != row.document { return "" }
+    let expression = "(() => { const nodes=document.querySelectorAll("; expression.push(q(row.locator.clone())); expression.push("); if(nodes.length!==1) return {}; const el=nodes[0]; if (el.tagName==='INPUT' && el.type===('pass'+'word')) return {}; return {text:")
+    expression.push(if row.checkbox { "el.indeterminate ? 'mixed' : !!el.checked" } else { "String(el.value)" })
+    expression.push("}; })()")
+    let pairs: Vec<(str, str)> = [("tabId".clone(), q(tab)), ("expression".clone(), q(expression))]
+    let reply = call_tool(mut s, "late-change", "preview_evaluate", pairs, true, 250)
+    if !reply.ok { return "" }
+    let value = json_raw_field(json_raw_field(reply.data, "value"), "text")
+    let secrets = std.sync.Shared.with_mutex(s.secrets) { mut values => values.clone() }
+    if !late_public_value(value.clone(), secrets) { return "" }
+    late_line(row, value)
+}
+
+fn late_line(row: LateTarget, value: str) -> str {
+    if value.len() == 0 || value == row.value { return "" }
+    let line = "late change: "; line.push(q(row.label)); line.push(if row.checkbox { " checked: " } else { " value: " }); line.push(value); line
+}
+
+fn late_attach(data: str, line: str) -> str {
+    if line.len() == 0 || !data.starts_with("{") || !data.ends_with("}") { return data.clone() }
+    let out = data[0..data.len()-1].clone()
+    if data.len() > 2 { out.push(",") }
+    out.push("\"late_change\":"); out.push(q(line)); out.push("}"); out
+}
+
+test "late observation command scope and privacy" {
+    assert late_page_command("snapshot")
+    assert late_page_command("click")
+    assert late_page_command("find")
+    assert !late_page_command("eval")
+    assert !late_page_command("console")
+    assert !late_public_value("\"private-text\"", ["private-text"])
+    assert late_public_value("\"public\"", ["private-text"])
+    assert !late_public_value("\"private\\ntext\"", ["private\ntext"])
+    assert late_attach("{}", "changed") == "{\"late_change\":\"changed\"}"
+    assert late_attach("{\"a\":1}", "changed") == "{\"a\":1,\"late_change\":\"changed\"}"
+}

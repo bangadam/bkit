@@ -124,7 +124,7 @@ pub fn capture_before(mut s: Session, tab: str, budget: u64) -> core.ReportBefor
 }
 
 /// Input actions always expose the target row, even when its semantic diff is empty.
-pub fn report_target(mut s: Session, req: core.Request, tab: str, arguments: Vec<(str, str)>, deadline: u64) -> str needs { std.sys.Poll, std.sys.Process, std.sys.Clock } {
+pub fn report_target(mut s: Session, req: core.Request, tab: str, arguments: Vec<(str, str)>, deadline: u64, remember: bool) -> str needs { std.sys.Poll, std.sys.Process, std.sys.Clock } {
     if req.op != "fill" && req.op != "type" && req.op != "select" && req.op != "check" && req.op != "uncheck" { return "".clone() }
     if req.op == "type" && req.arg.len() == 0 { return "".clone() }
     let locator = "".clone()
@@ -155,14 +155,24 @@ pub fn report_target(mut s: Session, req: core.Request, tab: str, arguments: Vec
     let label = if core.looks_like_ref(req.arg.clone()) { req.arg.clone() } else { "".clone() }
     line.push(core.page_line(rows[found], label).trim())
     if req.secret { line.push(" [value withheld]"); return line }
-    if req.op == "check" || req.op == "uncheck" {
-        line.push(if rows[found].mixed { " checked: mixed" } else if rows[found].checked { " checked: true" } else { " checked: false" })
-        return line
-    }
+    let checkbox = req.op == "check" || req.op == "uncheck"
+    if checkbox { line.push(if rows[found].mixed { " checked: mixed" } else if rows[found].checked { " checked: true" } else { " checked: false" }) }
+    let values = std.sync.Shared.with_mutex(s.secrets) { mut values => values.clone() }
+    let track = remember && !privacy_environment_use(req, values.clone()) && req.op != "type"
+    let key = locator.clone()
     let by_ref = locator.starts_with("scene-node=") || role.len() > 0
-    if by_ref && !s.evaluate_locator { line.push(" value: unavailable (engine lacks locator reads)"); return line }
+    if by_ref && !s.evaluate_locator {
+        if checkbox {
+            if track {
+                let native = "scene-node="; native.push(rows[found].element.native.clone())
+                late_remember(mut s, tab, native, req.arg.clone(), if rows[found].mixed { "\"mixed\"" } else if rows[found].checked { "true" } else { "false" }, true, "")
+            }
+            return line
+        }
+        line.push(" value: unavailable (engine lacks locator reads)"); return line
+    }
     let vp: Vec<(str, str)> = []
-    put_str(mut vp, "tabId", tab)
+    put_str(mut vp, "tabId", tab.clone())
     let expression = "(() => { const el = "
     if by_ref {
         let native_locator = "scene-node="
@@ -170,11 +180,12 @@ pub fn report_target(mut s: Session, req: core.Request, tab: str, arguments: Vec
         put_str(mut vp, "locator", native_locator)
         expression.push("this")
     } else {
-        expression.push("document.querySelector(")
+        expression.push("(() => {const nodes=document.querySelectorAll(")
         expression.push(q(locator))
-        expression.push(")")
+        expression.push("); return nodes.length===1 ? nodes[0] : null;})()")
     }
-    expression.push("; if (!el) return {}; if (el.tagName === 'INPUT' && el.type === ('pass' + 'word')) return {secret:true}; return el.matches('input,textarea,select') ? {text:String(el.value)} : {}; })()")
+    expression.push("; if (!el) return {}; if (el.tagName === 'INPUT' && el.type === ('pass' + 'word')) return {secret:true}; ")
+    expression.push(if checkbox { "return {text:el.indeterminate ? 'mixed' : !!el.checked}; })()" } else { "return el.matches('input,textarea,select') ? {text:String(el.value)} : {}; })()" })
     put_str(mut vp, "expression", expression)
     let value = report_call(mut s, "preview_evaluate", vp, deadline)
     if !value.ok { line.push(" value: unavailable"); return line }
@@ -182,13 +193,25 @@ pub fn report_target(mut s: Session, req: core.Request, tab: str, arguments: Vec
     let secret: Option<bool> = try { .Some(std.json.Cursor.new(std.bytes.of_str(payload.clone()).view_of()).bool_or("secret", false)?) } catch { std.json.Bad { .. } => .None }
     let secret = secret ?? { line.push(" value: unknown (malformed engine reply)"); return line }
     if secret { line.push(" [value withheld]"); return line }
+    let document = dstr(snap.data.clone(), "documentId")
     let text = json_raw_field(payload, "text")
-    if text.len() > 0 { line.push(" value: "); line.push(text) } else { line.push(" value: unavailable") }
+    if text.len() > 0 {
+        if !checkbox { line.push(" value: "); line.push(text.clone()) }
+        if track && late_public_value(text.clone(), values) {
+            if by_ref { key = "scene-node=".clone(); key.push(rows[found].element.native.clone()) }
+            late_remember(mut s, tab, key, req.arg.clone(), text, checkbox, document)
+        }
+    } else { line.push(" value: unavailable") }
     line
 }
 
 /// Reporting is best effort and returns data only: it cannot change the action's exit code.
 pub fn settle_after(mut s: Session, tab: str, before: core.ReportBefore, action: str, budget: u64) -> str needs { std.sys.Poll, std.sys.Process, std.sys.Clock } {
+    settle_window(mut s, tab, before, action, budget, 500)
+}
+
+/// A verified target effect starts the quiet window even when absent from the scene.
+pub fn settle_window(mut s: Session, tab: str, before: core.ReportBefore, action: str, budget: u64, window: u64) -> str needs { std.sys.Poll, std.sys.Process, std.sys.Clock } {
     let lines: Vec<str> = []
     if action.len() > 0 { lines.push(action.clone()) }
     let start = std.sys.Clock.now()
@@ -199,7 +222,7 @@ pub fn settle_after(mut s: Session, tab: str, before: core.ReportBefore, action:
     let last = before.current.clone()
     let after = last.clone()
     let quiet = start
-    let observed_change = false
+    let observed_change = window == 150
     let ok = before.ok
     loop {
         if report_left(deadline) < 10 { if deadline != cap { ok = false }; break }
@@ -211,8 +234,9 @@ pub fn settle_after(mut s: Session, tab: str, before: core.ReportBefore, action:
             quiet = now
         }
         last = after.clone()
+        if window == 0 { break }
         if observed_change && core.elapsed_ms(quiet, now) >= 150 { break }
-        if !observed_change && core.elapsed_ms(start, now) >= 500 { break }
+        if !observed_change && core.elapsed_ms(start, now) >= window { break }
         let remaining = report_left(deadline)
         if remaining <= 25 { if deadline != cap { ok = false }; break }
         std.sys.Clock.sleep(std.time.millis(25))
@@ -242,7 +266,12 @@ pub fn settle_after(mut s: Session, tab: str, before: core.ReportBefore, action:
     let changes = core.report_changes(before.seen, after, labels)
     for i in 0..changes.len() { lines.push(changes[i].clone()) }
     let changed = !core.report_same(before.seen, after)
-    if !changed { lines.push("no change within 500 ms".clone()) }
+    if !changed {
+        let line = "no change within "
+        line.push_u64(if window == 0 { 0 } else if observed_change { 150 } else { window })
+        line.push(" ms")
+        lines.push(line)
+    }
     let errors = if after.errors >= before.seen.errors { after.errors - before.seen.errors } else { after.errors }
     if errors > 0 {
         let line = "console: "

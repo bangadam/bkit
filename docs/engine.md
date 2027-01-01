@@ -41,13 +41,16 @@ speaks newline-delimited JSON envelopes.
 
 The pinned engine (`danielwh2/dormer@24a24bd`) is the baseline. A local fork adds
 extended capabilities while changes are being proposed upstream (ADR-0022). The CLI
-probes for each capability, so the same binary works with either engine.
+probes for each capability, so the same binary works with either engine. The fork
+is not public. Its current pin is `d4def1d02cdf29a423ef5e232cc437717e8f154e`, based
+on `24a24bd`; see [ADR-0022](adr/0022-memakai-fork-engine-lokal.md).
 
 | Capability | Pinned `24a24bd` | Local fork |
 | ---------- | ---------------- | ---------- |
 | Session daemon, stable refs, snapshot text, find, eval, screenshot PNG, console, requests | Yes | Yes |
 | Action report settle and identity check | Yes | Yes |
 | `type` real key events | DOM typing (`typed without key events`) | Real keys, focus-move protection, non-keyboard insertion |
+| `fill` | DOM typing with clearing | Direct value assignment, not per-key typing |
 | `press` keys | Enter, Tab, Escape, Space, arrows, with modifiers | Full keyboard, select-all/undo/redo, clipboard shortcuts refused |
 | `screenshot REF` / `--full-page` | No (`unsupported_backend`) | Yes |
 | `requests` detail (`request`, `response-body`) | Basic list (`status type "url"`) | Numbered, method/status, headers/bodies, fetch/XHR detail |
@@ -126,9 +129,20 @@ sessions only; see [benchmarks/README.md](../benchmarks/README.md).
 - **`data:` URLs are rejected.** Fixtures must be served over loopback HTTP.
 - **Console text from `eval`.** `console.error` inside `preview_evaluate` loses its
   text to `"Script error."`; console calls from page scripts are recorded intact.
-- **`type`/`fill` use DOM events**, so `event.isTrusted` is `false`; native clicks
-  are trusted.
+- **Typing depends on the engine.** PINNED `type` inserts through the DOM without
+  key events, and `fill` uses that path with clearing. FORK `type` sends real key
+  events with focus checks; text outside the keyboard uses insertion without IME
+  composition. FORK `fill` sets the value directly. `--native` is not a typing
+  option; the engine chooses the typing implementation. Native clicks are trusted.
 - **Engine timeout precision.** The engine's own wait timeout is coarse; the CLI
   client deadline (ADR-0006) is authoritative.
 - **Cross-origin frames** are handled by the fork with explicit truncation markers;
   unsupported frames are marked and skipped rather than silently dropped.
+
+### A committed page that is still loading
+
+The CLI checks each navigation tool's live `dormer list` schema for `allowLoading`; it never infers support from a version. When advertised, it sends `allowLoading:true` on open/navigate/reload/back/forward. The engine may return normal status with `loading:true` after its navigation deadline only if that same navigation committed a body with content. It keeps the resource load alive. A missing main document still fails.
+
+Finite navigation budgets reserve 750 ms, including the engine's extra 250 ms body probe, before the client deadline. Storage setup and pre-navigation observation consume the original deadline. The default remains 15000 ms; `--timeout 2500` offers an earlier usable-page result at the cost of less time for slow resources. No new flag or healthy-page sleep is added. Unlimited mode retains the engine's 60000 ms contract cap.
+
+The public pinned engine does not advertise this property. It still fails at the deadline, with advice to wait for the resource or use an engine that advertises `allowLoading`, and to inspect tabs before retrying. With the fork, the page stays usable when a script, image, stylesheet or iframe hangs after the body has content. A script that hangs in the head stops WebKit before any body exists, so that navigation still fails at the deadline and a fresh `open` leaves no tab. A stylesheet that hangs in the head, or an almost empty page, is kept but not drawn yet: input is refused with an explanation, and `eval` and `read` work. Going back or forward to a page whose load was interrupted succeeds and reports `loading:false`, because WebKit restores it without fetching the missing resource again.

@@ -33,3 +33,11 @@ Kalau engine yang memegang deadline, client bisa menunggu lebih lama dari `--tim
 - `bkit click e1` dengan `--timeout 100` gagal lokal tanpa menyentuh engine; tidak ada klik setengah jalan.
 - Karena engine tidak presisi, command bisa melewati deadline sedikit (satu round trip extra). CLI tetap menutup socket saat deadline lewat, jadi latensi terburuk = deadline + waktu baca satu baris.
 - `--timeout 0` adalah mode debug/manual: command bisa menggantung selama engine menggantung. Bukan default.
+
+## Amendemen 2027-01-01 — satu deadline untuk hasil navigasi
+
+Halaman realistis tanpa judul mengungkap bahwa pembacaan status setelah navigasi memulai budget penuh lagi. Kini navigasi, status, dan laporan memakai deadline absolut yang sama, dengan cadangan 400 ms untuk pengiriman balasan. Timer navigasi engine tetap dikurangi 750 ms untuk probe body dan pekerjaan sesudahnya. Status `loading:true` tidak menunggu judul; status berikutnya memakai sisa waktu, bukan timeout awal. Laporan yang kehabisan waktu menghasilkan `changes: unknown` tanpa mengubah sukses navigasi menjadi timeout client.
+
+Input click/fill/hover/type pada status loading diperiksa dengan observasi animation frame terbatas (timer 100 ms, total budget pemeriksaan paling lama 350 ms). Bila frame tidak muncul, CLI menolak sebelum dispatch dan menjelaskan bahwa halaman belum digambar; tunggu atau gunakan eval/read. Status loading saja tidak melarang input pada halaman yang sudah digambar.
+
+Sesudah open gagal tanpa tab, nama target kosong ditolak saat admission. Lane yang telah dipensiunkan juga memakai nama kosong dan dapat masih berfase Opening; lane tersebut tidak boleh menerima input baru. Pengujian harus memastikan `no_tab` segera, bukan menunggu deadline. Pembatalan back/forward oleh engine (`NSURLErrorDomain -999`) tetap error dan tidak boleh diubah menjadi sukses atau diulang diam-diam.

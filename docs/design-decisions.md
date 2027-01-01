@@ -7,10 +7,9 @@ list of statuses and cross-references. Specs live in [`docs/specs/`](specs/) and
 also Indonesian design records; the [glossary](glossary.md) defines terms used across
 code and docs.
 
-Statuses below mirror the ADR index as recorded. Some ADRs are marked "accepted, not
-yet implemented" in their header even though later amendments or the current code
-implement part of the decision; treat the code, tests and CHANGELOG as the current
-behavior and the ADR as the decision record.
+Statuses below reflect the 2026-12-31 amendment to the ADR index, checked against
+source and test coverage. Historical ADR headers remain unchanged. Implementation
+status does not certify a passing release gate or the real-agent trial.
 
 ## Index
 
@@ -24,19 +23,19 @@ behavior and the ADR as the decision record.
 | [0006](adr/0006-anggaran-timeout.md) | Timeout budget and deadline ownership | Accepted | The CLI client owns the deadline and passes remaining budget to the engine (max 60 s). |
 | [0007](adr/0007-state-dan-tab.md) | State root, session naming, tab model | Accepted; extended by 0014 and 0021 | State lives under `$BKIT_STATE`/`~/.local/state/bkit`/`/tmp/bkit-state`; socket path is bounded by macOS `sun_path`; tab name equals engine `tabId`. |
 | [0008](adr/0008-nama-lisensi-pin.md) | Name, license, native-kit pin strategy | Accepted; pin changed by 0011, fork rules by 0022 | Project name `bkit`, MIT license, pinned engine baseline. |
-| [0009](adr/0009-format-spec-runner.md) | Spec runner format: list of `bkit` commands | Accepted | Specs are plain lists of `bkit` commands with `expect`, not a new scripting language. |
-| [0010](adr/0010-target-pengganti-playwright-cli.md) | `bkit` for daily agent work, `playwright-cli` for final Chromium evidence | Accepted | bkit is not a drop-in Playwright replacement; Chromium evidence remains with `playwright-cli`. |
+| [0009](adr/0009-format-spec-runner.md) | Spec runner format: list of `bkit` commands | Implemented; HTML report deferred | Specs are plain lists of `bkit` commands with `expect`, not a new scripting language. |
+| [0010](adr/0010-target-pengganti-playwright-cli.md) | `bkit` for daily agent work, `playwright-cli` for final Chromium evidence | Commands and skill implemented; adoption gate open | bkit is not a drop-in Playwright replacement; Chromium evidence remains with `playwright-cli`. |
 | [0011](adr/0011-pindah-engine-ke-dormer.md) | Move the engine pin to Dormer `24a24bd` | Accepted; implemented 2026-12-30 | Engine pin upgraded from native-kit to Dormer at commit `24a24bd`. |
 | [0012](adr/0012-aksi-menunggu-dan-target.md) | Actions wait until ready; role and coordinate targets | Accepted; implemented 2026-12-30 | Actions retry only on rejected outcomes, check element identity first, and support role/name and coordinate targets. |
-| [0013](adr/0013-kemampuan-engine-lewat-api-publik.md) | Missing engine capabilities via public WebKit API | Accepted | Engine gaps are filled in the engine through public WebKit APIs, not in the CLI. |
-| [0014](adr/0014-login-dan-penyimpanan-session.md) | Tabs in one session share login | Accepted; points 1-4 and 6 implemented | One profile per session; isolated tabs opt out; persistent profiles and state save/load are explicit. |
-| [0015](adr/0015-bukti-e2e-video-dan-skrip.md) | E2E evidence: video and scripts | Accepted | Video is recorded by the engine with a timeline; scripts are command lists with proof steps. |
-| [0016](adr/0016-mock-jaringan-di-halaman.md) | Network mocking via in-page hooks | Accepted | Fetch/XHR mocks are implemented as page hooks with explicit `[mock]` provenance. |
+| [0013](adr/0013-kemampuan-engine-lewat-api-publik.md) | Missing engine capabilities via public WebKit API | Implemented in local fork; separately tested | Engine gaps are filled in the engine through public WebKit APIs, not in the CLI. |
+| [0014](adr/0014-login-dan-penyimpanan-session.md) | Tabs in one session share login | Persistent profiles implemented; state save/load requires fork | One profile per session; isolated tabs opt out; persistent profiles and state save/load are explicit. |
+| [0015](adr/0015-bukti-e2e-video-dan-skrip.md) | E2E evidence: video and scripts | Implemented; video/trace requires fork | Video is recorded by the engine with a timeline; scripts are command lists with proof steps. |
+| [0016](adr/0016-mock-jaringan-di-halaman.md) | Network mocking via in-page hooks | Implemented in CLI and fork | Fetch/XHR mocks are implemented as page hooks with explicit `[mock]` provenance. |
 | [0017](adr/0017-argumen-ketat.md) | Unused arguments are errors | Accepted; implemented 2026-12-30 | Unused flags and wrong arity fail with usage; suggestions are not aliases. |
-| [0018](adr/0018-membaca-isi-halaman.md) | `snapshot` and `find` read the whole page | Accepted; implemented 2026-12-30 | Page reading never truncates silently; `read REF` waits for the fork. |
+| [0018](adr/0018-membaca-isi-halaman.md) | `snapshot` and `find` read the whole page | Accepted; implemented 2026-12-30 | Page reading never truncates silently; `read REF` is available with the fork. |
 | [0019](adr/0019-tab-paralel.md) | Different tabs run in parallel | Accepted; implemented 2026-12-30 | Different tabs run concurrently; commands on one tab queue in order. |
-| [0020](adr/0020-file-dan-sertifikat-lokal.md) | Downloads, multi-file upload, local certificates | Accepted; points 1-3 implemented | Downloads are bounded and cleaned up; uploads are bounded; local HTTPS trust is localhost-only. |
-| [0021](adr/0021-nyaman-dipakai-agent-ai.md) | bkit works well in AI-agent hands | Accepted; implemented 2026-12-30 | Action change reports, project-derived session names, strict refs, and bounded text output. |
+| [0020](adr/0020-file-dan-sertifikat-lokal.md) | Downloads, multi-file upload, local certificates | Downloads implemented; extended upload and local trust require fork | Downloads are bounded and cleaned up; uploads are bounded; local HTTPS trust is localhost-only. |
+| [0021](adr/0021-nyaman-dipakai-agent-ai.md) | bkit works well in AI-agent hands | Implemented; real-agent trial remains open | Action change reports, project-derived session names, strict refs, and bounded text output. |
 | [0022](adr/0022-memakai-fork-engine-lokal.md) | Use a local Dormer fork until upstream accepts changes | Accepted | Fork-only features are capability-probed and tested separately from the pinned engine. |
 
 ## Specs
@@ -62,5 +61,5 @@ behavior and the ADR as the decision record.
 
 - One ADR records one rebuttable decision. If a decision changes, add a new ADR and
   mark the old one as amended/superseded instead of deleting it.
-- Existing ADRs are preserved in Indonesian. New ADRs may be written in English; add
+- Preserve ADR history and write dated amendments in Indonesian. Add
   an entry to this overview and to `docs/adr/README.md`.

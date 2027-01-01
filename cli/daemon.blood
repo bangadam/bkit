@@ -314,22 +314,58 @@ fn session_open(mut s: Session, pairs: Vec<(str, str)>, persistent: bool, budget
         } else { reply }
     }
 }
+/// Leave 500 ms for IPC/status and the engine's optional 250 ms body probe.
+fn navigation_timeout_ms(remaining: u64) -> u64 {
+    let bounded = core.engine_timeout_ms(remaining)
+    if remaining == 0 { return bounded }
+    if bounded > 850 { return bounded - 750 }
+    if bounded > 450 { return (bounded - 250) / 2 }
+    100
+}
+
+/// Preserve the command's original deadline across storage and pre-navigation capture.
+fn navigation_budget(deadline: u64) -> u64 needs { std.sys.Clock } {
+    if deadline == 0 { return 0 }
+    let left = core.ns_left(deadline, std.sys.Clock.now()) / 1_000_000
+    if left == 0 { 1 } else { left }
+}
+
+test "navigation deadline includes the optional body probe and schema minimum" {
+    assert navigation_timeout_ms(15000) + 250 < 15000
+    assert navigation_timeout_ms(2500) + 250 < 2500
+    assert navigation_timeout_ms(450) == 100
+    assert navigation_timeout_ms(800) >= 100
+    assert navigation_timeout_ms(0) == 60000
+}
+
+fn navigation_tool(tool: str) -> bool {
+    tool == "preview_open" || tool == "preview_navigate" || tool == "preview_reload" || tool == "preview_back" || tool == "preview_forward"
+}
+
+fn navigation_failure(schema: str, tool: str, input: core.Reply) -> core.Reply {
+    let reply = input.clone()
+    if !reply.ok && !core.engine_property(schema, tool, "allowLoading") && (reply.code == "timeout" || reply.code == "navigation_failed") {
+        reply.message.push("; this engine cannot retain a still-loading navigation at its deadline. Retry after the resource responds, or use an engine advertising allowLoading; inspect existing tabs before repeating navigation")
+    }
+    reply
+}
+
 fn open_timeout_arguments(pairs: Vec<(str, str)>, remaining: u64) -> Vec<(str, str)> {
     let out: Vec<(str, str)> = []
     for pair in pairs { if pair.0 != "timeoutMs" { out.push(pair.clone()) } }
     let timeout = ""
-    timeout.push_u64(core.engine_timeout_ms(remaining))
+    timeout.push_u64(navigation_timeout_ms(remaining))
     out.push(("timeoutMs".clone(), timeout))
     out
 }
 
 test "session open sends clamped remaining engine timeout including fallback" {
     let pairs: Vec<(str, str)> = [("tabId".clone(), q("t2")), ("timeoutMs".clone(), "999999".clone())]
-    assert obj(open_timeout_arguments(pairs, 15000)) == "{\"tabId\":\"t2\",\"timeoutMs\":15000}"
-    assert obj(open_timeout_arguments(pairs, 5000)).contains("\"timeoutMs\":5000")
-    assert obj(open_timeout_arguments(pairs, 90000)).contains("\"timeoutMs\":60000")
+    assert obj(open_timeout_arguments(pairs, 15000)) == "{\"tabId\":\"t2\",\"timeoutMs\":14250}"
+    assert obj(open_timeout_arguments(pairs, 5000)).contains("\"timeoutMs\":4250")
+    assert obj(open_timeout_arguments(pairs, 90000)).contains("\"timeoutMs\":59250")
     assert obj(open_timeout_arguments(pairs, 0)).contains("\"timeoutMs\":60000")
-    assert obj(open_timeout_arguments(pairs, 4800)).contains("\"timeoutMs\":4800")
+    assert obj(open_timeout_arguments(pairs, 4800)).contains("\"timeoutMs\":4050")
 }
 
 fn arguments_have_profile(pairs: Vec<(str, str)>) -> bool {
@@ -570,21 +606,19 @@ fn json_raw_field(data: str, key: str) -> str {
 
 /// Reads the tab's current status after a navigation/creation step so the printed output has a
 /// settled title (the engine's navigation reply is captured before WebKit updates it).
-fn status_after(mut s: Session, target: str, fallback: str, timeout_ms: u64) -> str needs { std.sys.Poll, std.sys.Process, std.sys.Clock } {
+fn status_after(mut s: Session, target: str, fallback: str, deadline: u64) -> str needs { std.sys.Poll, std.sys.Process, std.sys.Clock } {
     let pairs: Vec<(str, str)> = []
     put_str(mut pairs, "tabId", target)
     let started = std.sys.Clock.now()
     let data = fallback.clone()
     loop {
-        let elapsed = core.elapsed_ms(started, std.sys.Clock.now())
-        let left = core.remaining_ms(timeout_ms, elapsed)
-        if timeout_ms > 0 && left < core.MIN_BUDGET_MS { break }
-        let reply = call_tool(mut s, "status", "preview_status", pairs, false, left)
+        if report_left(deadline) < 100 { break }
+        let reply = report_call(mut s, "preview_status", pairs, deadline)
         if !reply.ok || required_json_text(reply.data.clone(), "url").is_none() { break }
         data = reply.data.clone()
         // Navigation can expose the new URL before WebKit updates its title.
         // Metadata settles independently of whether action reporting was requested.
-        if json_string_field(data.clone(), "title").len() > 0 || json_string_field(data.clone(), "url") == "about:blank" || core.elapsed_ms(started, std.sys.Clock.now()) >= 500 { break }
+        if json_raw_field(data.clone(), "loading") == "true" || json_string_field(data.clone(), "title").len() > 0 || json_string_field(data.clone(), "url") == "about:blank" || core.elapsed_ms(started, std.sys.Clock.now()) >= 500 { break }
         std.sys.Clock.sleep(std.time.millis(25))
     }
     remember_url(mut s, data.clone())
@@ -640,11 +674,12 @@ fn call_engine(mut s: Session, op: str, tool: str, base_pairs: Vec<(str, str)>, 
         let elapsed = core.elapsed_ms(started, std.sys.Clock.now())
         let left = core.remaining_ms(budget_ms, elapsed)
         let timeout_source = if raw_budget { budget_ms } else { left }
-        let eng_timeout = core.engine_timeout_ms(timeout_source)
+        let eng_timeout = if navigation_tool(tool.clone()) { navigation_timeout_ms(timeout_source) } else { core.engine_timeout_ms(timeout_source) }
         let pairs: Vec<(str, str)> = []
         for i in 0..base_pairs.len() {
             pairs.push((base_pairs[i].0.clone(), base_pairs[i].1.clone()))
         }
+        if navigation_tool(tool.clone()) && core.engine_property(s.schema.clone(), tool.clone(), "allowLoading") { pairs.push(("allowLoading", "true")) }
         if send_timeout {
             let text = ""
             text.push_u64(eng_timeout)
@@ -728,6 +763,8 @@ fn handle_request_raw(mut s: Session, req_line: str) -> Handled needs { std.sys.
     }
     if req.secret && req.value.len() > 0 { std.sync.Shared.with_mutex(s.secrets) { mut secrets => if !secrets.contains(req.value.clone()) { secrets.push(req.value.clone()) } } }
     let op = req.op.clone()
+    // Reserve delivery time once; navigation, metadata and reports share the rest.
+    let navigation_deadline = core.deadline_ns(std.sys.Clock.now(), if req.timeout_ms > 400 { req.timeout_ms - 400 } else { req.timeout_ms })
     if evidence_command(op) { return handle_evidence(mut s, req) }
     if mock_command(op) { return handle_mock(mut s, req) }
     if op == "upload" && !core.engine_property(s.schema.clone(), "preview_act", "paths") {
@@ -800,21 +837,24 @@ fn handle_request_raw(mut s: Session, req_line: str) -> Handled needs { std.sys.
         if req.trust_localhost { pairs.push(("trustLocalhost", "true")) }
         if req.hold_dialogs { pairs.push(("holdDialogs", "true")) }
         if core.engine_property(s.schema.clone(), "preview_open", "networkDetails") { pairs.push(("networkDetails", "true")) }
+        if core.engine_property(s.schema.clone(), "preview_open", "allowLoading") { pairs.push(("allowLoading", "true")) }
         for pair in (std.sync.Shared.with_mutex(s.store) { mut store => store_open_arguments(store, if req.arg.len() > 0 { req.arg.clone() } else { "about:blank".clone() }, req.isolated) }) { pairs.push(pair.clone()) }
         if req.value.len() > 0 {
             // The engine's `lockOrigin` is a boolean that locks navigation/uploads to the
             // opened URL's origin; the CLI flag carries the URL on wire v1.
             pairs.push(("lockOrigin".clone(), "true".clone()))
         }
-        let deadline = core.deadline_ns(std.sys.Clock.now(), req.timeout_ms)
+        let deadline = navigation_deadline
         let empty = core.report_empty(target.clone())
         empty.complete = true
         let before = core.ReportBefore { seen: empty.clone(), current: empty.clone(), ok: true }
-        let reply = session_open(mut s, pairs, req.persistent, req.timeout_ms)
+        let budget = navigation_budget(deadline)
+        if budget > 0 && budget < 400 { return handled_err("timeout", "Command budget expired before navigation could be sent") }
+        let reply = navigation_failure(s.schema.clone(), "preview_open", session_open(mut s, pairs, req.persistent, budget))
         let shared_after = std.sync.Shared.with_mutex(s.storage_mode) { mut mode => mode.clone() }
         if shared_after == 2 && req.persistent { return handled_err("connect_failed", "Persistent login cannot be opened: sandbox blocks WebKit storage") }
         if reply.ok {
-            let data = status_after(mut s, target.clone(), reply.data.clone(), req.timeout_ms)
+            let data = status_after(mut s, target.clone(), reply.data.clone(), deadline)
             if blank_navigation(req.arg.clone(), data.clone()) {
                 let cleanup: Vec<(str, str)> = []
                 put_str(mut cleanup, "tabId", target.clone())
@@ -826,7 +866,7 @@ fn handle_request_raw(mut s: Session, req_line: str) -> Handled needs { std.sys.
             s.tabs.push(target.clone())
             s.tab = target.clone()
             let report = if req.no_report { "".clone() } else { settle_after(mut s, target.clone(), before, "opened".clone(), deadline) }
-            let settled = status_after(mut s, target, data, req.timeout_ms)
+            let settled = status_after(mut s, target, data, deadline)
             if shared_after == 2 {
                 settled = with_unshared_login(settled)
                 report = core.report_with_target(if report.len() > 0 { report } else { core.report_json([], "", .None, 0) }, "login: not shared between tabs (sandbox blocks WebKit storage)")
@@ -861,22 +901,38 @@ fn handle_request_raw(mut s: Session, req_line: str) -> Handled needs { std.sys.
             put_int(mut pairs, "height", req.height)
         }
         let send_timeout = op != "resize"
-        let deadline = core.deadline_ns(std.sys.Clock.now(), req.timeout_ms)
+        let deadline = navigation_deadline
         let before = if req.no_report { core.ReportBefore { seen: core.report_empty(target.clone()), current: core.report_empty(target.clone()), ok: false } } else { capture_before(mut s, target.clone(), deadline) }
-        let reply = call_tool(mut s, op.clone(), tool, pairs, send_timeout, req.timeout_ms)
+        let budget = if send_timeout { navigation_budget(deadline) } else { req.timeout_ms }
+        if send_timeout && budget > 0 && budget < 400 { return handled_err("timeout", "Command budget expired before navigation could be sent") }
+        let reply = navigation_failure(s.schema.clone(), tool.clone(), call_tool(mut s, op.clone(), tool, pairs, send_timeout, budget))
         if reply.ok {
             let data = if op == "resize" {
                 reply.data.clone()
             } else {
                 s.refs.invalidate(target.clone())
-                status_after(mut s, target.clone(), reply.data.clone(), req.timeout_ms)
+                status_after(mut s, target.clone(), reply.data.clone(), deadline)
             }
             if op == "goto" && blank_navigation(req.arg.clone(), data.clone()) {
                 return handled_reply(core.Reply { ok: false, code: "navigation_failed", message: "Navigation ended at about:blank instead of the requested URL", data, effect: "unknown", next: "", joined: false, tabs: -1, report: "" })
             }
             reply.data = data
-            if !req.no_report || !reply.ok { reply.report = settle_after(mut s, target.clone(), before, op.clone(), deadline) }
-            if op != "resize" { reply.data = status_after(mut s, target, reply.data.clone(), req.timeout_ms) }
+            if !req.no_report || !reply.ok {
+                let verified = false
+                if op == "resize" {
+                    let vp: Vec<(str, str)> = []
+                    put_str(mut vp, "tabId", target.clone())
+                    let expression = "innerWidth === "
+                    expression.push_i64(req.width)
+                    expression.push(" && innerHeight === ")
+                    expression.push_i64(req.height)
+                    put_str(mut vp, "expression", expression)
+                    let viewport = report_call(mut s, "preview_evaluate", vp, deadline)
+                    verified = viewport.ok && json_raw_field(viewport.data, "value") == "true"
+                }
+                reply.report = settle_window(mut s, target.clone(), before, op.clone(), deadline, if verified { 150 } else { 500 })
+            }
+            if op != "resize" { reply.data = status_after(mut s, target, reply.data.clone(), deadline) }
             return handled_reply(reply)
         }
         return handled_reply(reply)
@@ -918,13 +974,15 @@ fn handle_request_raw(mut s: Session, req_line: str) -> Handled needs { std.sys.
         for pair in (std.sync.Shared.with_mutex(s.store) { mut store => store_open_arguments(store, url.clone(), req.isolated) }) { pairs.push(pair.clone()) }
         put_int(mut pairs, "width", req.width)
         put_int(mut pairs, "height", req.height)
-        let deadline = core.deadline_ns(std.sys.Clock.now(), req.timeout_ms)
+        let deadline = navigation_deadline
         let empty = core.report_empty(target.clone())
         empty.complete = true
         let before = core.ReportBefore { seen: empty.clone(), current: empty.clone(), ok: true }
-        let reply = call_tool(mut s, "open", "preview_open", pairs, true, req.timeout_ms)
+        let budget = navigation_budget(deadline)
+        if budget > 0 && budget < 400 { return handled_err("timeout", "Command budget expired before navigation could be sent") }
+        let reply = navigation_failure(s.schema.clone(), "preview_open", call_tool(mut s, "open", "preview_open", pairs, true, budget))
         if reply.ok {
-            let data = status_after(mut s, target.clone(), reply.data.clone(), req.timeout_ms)
+            let data = status_after(mut s, target.clone(), reply.data.clone(), deadline)
             if blank_navigation(url, data.clone()) {
                 let cleanup: Vec<(str, str)> = []
                 put_str(mut cleanup, "tabId", target.clone())
@@ -935,7 +993,7 @@ fn handle_request_raw(mut s: Session, req_line: str) -> Handled needs { std.sys.
             s.tabs.push(target.clone())
             s.tab = target.clone()
             let report = if req.no_report { "".clone() } else { settle_after(mut s, target.clone(), before, "opened".clone(), deadline) }
-            let settled = status_after(mut s, target, data, req.timeout_ms)
+            let settled = status_after(mut s, target, data, deadline)
             return handled_reply(core.Reply { ok: true, code: "", message: "", data: settled, effect: "", next: "", joined: true, tabs: s.tabs.len().to_i64(), report })
         }
         return handled_reply(reply)
@@ -1438,10 +1496,14 @@ fn handle_action(mut s: Session, req: core.Request, op: str) -> Handled needs { 
     }
     let started = command_started
     let deadline = core.deadline_ns(started, req.timeout_ms)
+    if (op == "click" || op == "fill" || op == "hover" || op == "type") && loading_without_frame(mut s, target.clone(), deadline) {
+        return handled_err("operation_failed", "The page is still loading and has not been drawn; wait for it to finish, or use eval/read to inspect the document before trying input again")
+    }
     let before = if req.no_report { core.ReportBefore { seen: core.report_empty(target.clone()), current: core.report_empty(target.clone()), ok: false } } else { capture_before(mut s, target.clone(), deadline) }
     let friendly = action_line(s.refs, target.clone(), req.arg.clone(), op.clone())
     if op == "type" && !s.fill_supported { friendly.push("; typed without key events") }
     let reply = core.parse_reply("{\"ok\":true,\"data\":{}}")
+    let no_action = false
     loop {
         let elapsed = core.elapsed_ms(started, std.sys.Clock.now())
         let left = core.remaining_ms(req.timeout_ms, elapsed)
@@ -1484,7 +1546,7 @@ fn handle_action(mut s: Session, req: core.Request, op: str) -> Handled needs { 
             let check = snapshot_for(mut s, target.clone(), loc, false, left)
             if !check.ok { return handled_err(check.code, check.message) }
             if check.rows.len() != 1 { return handled_err("ambiguous_target", "check requires exactly one element") }
-            if !check.rows[0].mixed && check.rows[0].checked == (op == "check") { break }
+            if !check.rows[0].mixed && check.rows[0].checked == (op == "check") { no_action = true; break }
         }
         let attempt = if left == 0 || left > 500 { 500 } else { left }
         reply = call_tool(mut s, op.clone(), "preview_act", guarded_pairs, true, attempt)
@@ -1514,7 +1576,10 @@ fn handle_action(mut s: Session, req: core.Request, op: str) -> Handled needs { 
         let loc = match s.refs.locator(target.clone(), state_locator.clone()) { .Ok(v) => v, .Err(_) => "".clone() }
         let check = if loc.len() > 0 && (deadline == 0 || left >= core.MIN_BUDGET_MS) { snapshot_for(mut s, target.clone(), loc, false, left) } else { SnapshotOutcome { ok: false, code: "timeout", message: "Checkbox verification budget expired", data: "{}", els: [], labels: [], rows: [], truncated: false } }
         if !check.ok || check.rows.len() != 1 || check.rows[0].mixed || check.rows[0].checked != (op == "check") {
-            return handled_reply(core.Reply { ok: false, code: "operation_failed", message: "Checkbox did not reach the requested state; inspect the page before repeating", data: reply.data.clone(), effect: "unknown", next: "Inspect the checkbox state before repeating", joined: false, tabs: -1, report: "" })
+            let failed = core.Reply { ok: false, code: "operation_failed", message: "Checkbox did not reach the requested state; inspect the page before repeating", data: reply.data.clone(), effect: "unknown", next: "Inspect the checkbox state before repeating", joined: false, tabs: -1, report: "" }
+            let state = report_target(mut s, req, target.clone(), pairs, deadline, true)
+            failed.report = core.report_json([friendly, state, "requested checked state differs from the settled target"], "", .None, 0)
+            return handled_reply(failed)
         }
     }
     if op == "fill" && req.submit {
@@ -1531,17 +1596,44 @@ fn handle_action(mut s: Session, req: core.Request, op: str) -> Handled needs { 
         }
         if !req.no_report {
             sent.report = settle_after(mut s, target.clone(), before, friendly, deadline)
-            let state = report_target(mut s, req, target, pairs, deadline)
+            let state = report_target(mut s, req, target, pairs, deadline, true)
             sent.report = core.report_with_target(sent.report.clone(), state)
         }
         return handled_reply(sent)
     }
     if !req.no_report || !reply.ok {
-        reply.report = settle_after(mut s, target.clone(), before, friendly, deadline)
-        let state = report_target(mut s, req, target, pairs, deadline)
+        let state = if op == "type" { "".clone() } else { report_target(mut s, req, target.clone(), pairs, deadline, false) }
+        let verified = op == "check" || op == "uncheck"
+        if (op == "fill" || op == "select") && !req.secret && !state.ends_with(" [value withheld]") {
+            let expected = " value: "
+            expected.push(q(req.value.clone()))
+            verified = state.ends_with(expected)
+        }
+        let window: u64 = if no_action { 0 } else if verified { 150 } else { 500 }
+        reply.report = settle_window(mut s, target.clone(), before, friendly, deadline, window)
+        state = report_target(mut s, req, target, pairs, deadline, true)
         reply.report = core.report_with_target(reply.report.clone(), state)
+        if (op == "fill" || op == "select") && !req.secret && state.contains(" value: ") && !state.ends_with(" [value withheld]") {
+            let expected = " value: "
+            expected.push(q(req.value.clone()))
+            if !state.ends_with(expected) { reply.report = core.report_with_target(reply.report.clone(), "requested value differs from the settled target") }
+        }
+        if (op == "check" || op == "uncheck") && !state.ends_with(if op == "check" { " checked: true" } else { " checked: false" }) {
+            reply.report = core.report_with_target(reply.report.clone(), "requested checked state differs from the settled target")
+        }
     }
     handled_reply(reply)
+}
+
+/// Loading alone does not block input: require a missing animation frame too.
+fn loading_without_frame(mut s: Session, tab: str, deadline: u64) -> bool needs { std.sys.Poll, std.sys.Process, std.sys.Clock } {
+    let cap = std.sys.Clock.now() + 350_000_000
+    let until = if deadline == 0 || deadline > cap { cap } else { deadline }
+    if report_left(until) < 150 { return false }
+    let status = report_call(mut s, "preview_status", [("tabId".clone(), q(tab.clone()))], until)
+    if !status.ok || json_raw_field(status.data, "loading") != "true" { return false }
+    let frame = report_call(mut s, "preview_evaluate", [("tabId".clone(), q(tab)), ("expression".clone(), q("new Promise(resolve=>{let done=false;requestAnimationFrame(()=>{done=true;resolve(true)});setTimeout(()=>{if(!done)resolve(false)},100)})"))], until)
+    frame.ok && json_raw_field(frame.data, "value") == "false"
 }
 
 /// Enter belongs to the filled target, even when another control previously had focus.

@@ -87,3 +87,21 @@ Dicatat supaya tidak hilang, bukan dijanjikan:
 ## Amendemen 2026-12-30 — syarat untuk agent
 
 ADR-0021 menambah dua syarat sebelum `bkit` menjadi default di poin 3: `tests/agent.py` lulus dan uji dengan agent sungguhan. Ia juga memajukan skill ke langkah 3. Gerbang 30 skenario tidak berubah.
+
+## Amendemen 2027-01-01 — halaman yang tidak pernah selesai dimuat
+
+Butir “Halaman yang tidak pernah selesai dimuat” kini mempunyai kandidat CLI berbasis kontrak engine. `open`, `tab-new`, `goto`, `reload`, `back`, dan `forward` mengirim `allowLoading:true` hanya bila properti itu tercantum pada skema tool di `dormer list`; nomor versi tidak dipakai. Bila engine membuktikan navigasi baru sudah committed dan mempunyai isi body, batas waktu menghasilkan sukses dengan tab tetap hidup, teks `still loading`, dan boolean JSON `loading:true`. Permintaan dokumen utama yang belum menghasilkan body tetap gagal (exit 4 atau 5); tidak dianggap halaman yang bisa dipakai.
+
+Default tetap 15 detik. Navigasi mendapat sisa anggaran dikurangi 750 ms: 250 ms untuk probe body engine, sisanya untuk IPC/status. Penyimpanan profil dan pengamatan sebelum navigasi memakai deadline awal yang sama. Halaman sehat selesai seperti biasa tanpa jeda atau baris tambahan. Pengguna yang perlu kendali lebih cepat dapat memakai `--timeout 2500`; ini juga mempersingkat kesempatan resource lambat untuk selesai. Tidak ada flag baru karena `--timeout` sudah mencukupi. `--timeout 0` tetap memakai batas kontrak engine 60 detik; tidak ada perbaikan loop tanpa batas yang diklaim.
+
+PINNED dan FORK sekarang tidak mengiklankan properti tersebut; keduanya tetap gagal dengan penjelasan bahwa engine tidak bisa mempertahankan navigasi loading pada deadline, saran menunggu resource atau memakai engine dengan `allowLoading`, dan anjuran memeriksa tab sebelum mengulang. Kandidat belum memenuhi penerimaan penuh: native click/fill pada script atau stylesheet yang menahan parser gagal `timeout`/`No committed frame for input`, sedangkan image/iframe berhasil. Snapshot, status, pelepasan resource, navigasi berikutnya, close, dan kill diperiksa terpisah. Jangan menyebut semua halaman loading sudah bisa dipakai untuk input sampai temuan engine itu diperbaiki dan diverifikasi.
+
+## Amendemen 2027-01-01 — halaman realistis dan input sebelum paint
+
+Fixture kini mencakup sedikitnya dua belas paragraf serta halaman tanpa judul: helper lama menyisipkan judul dan menyembunyikan budget status yang dimulai ulang. Koreksi ADR-0006 membatasi seluruh pekerjaan setelah navigasi pada sisa deadline dengan cadangan pengiriman 400 ms. Bila laporan tidak muat, hasil tetap sukses dengan `changes: unknown`, bukan memulai timeout penuh lagi.
+
+Input pada halaman loading yang belum menghasilkan animation frame kini ditolak sebelum dispatch, dengan penjelasan halaman belum digambar serta saran menunggu atau memakai eval/read. Ini bukan klaim bahwa engine bisa mengklik halaman yang belum digambar. Input pada halaman loading yang sudah digambar tetap diuji lewat efek klik dan nilai isian nyata. Sesudah open gagal tanpa tab, input harus segera menghasilkan `no_tab`. Matriks tetap mempertahankan kegagalan back/forward dari engine (`NSURLErrorDomain -999`) sebagai kegagalan penerimaan, bukan melonggarkan tes agar lulus.
+
+### Amendemen 2027-01-01 — keadaan akhir halaman yang masih loading
+
+Catatan "belum memenuhi penerimaan" di atas sudah diselesaikan pada fork `d4def1d`. Klik dan isian bekerja di halaman yang sudah digambar walau masih loading. Di halaman yang belum digambar WebKit, aksi ditolak dengan penjelasan, karena belum ada yang terlihat. `back`/`forward` ke halaman yang pemuatannya terputus berhasil dengan `loading:false`. Engine publik `24a24bd` tetap gagal pada deadline.
